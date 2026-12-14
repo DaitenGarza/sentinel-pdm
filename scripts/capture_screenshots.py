@@ -212,6 +212,10 @@ def main(names: list[str]) -> None:
             dt = DevTools(ws)
             dt.call("Page.enable")
             dt.call("Runtime.enable")
+            # The faint film grain is noise, which PNG cannot compress: it makes every file about five times larger.
+            dt.call("Page.addScriptToEvaluateOnNewDocument", source="""addEventListener('DOMContentLoaded', () => {
+                document.head.insertAdjacentHTML('beforeend', '<style>.stApp::after { display: none !important; }</style>');
+            })""")
             dt.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark"}])
             print(f"Capturing {len(shots)} screenshot(s):")
             for name, path, actions in shots:

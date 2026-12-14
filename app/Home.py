@@ -380,8 +380,8 @@ else:
 # --------------------------------------------------------------------------------------------
 C.ui.section("How we got here",
              f"Daily maximum of each pump's 7-day failure risk over the last {HEATMAP_DAYS} days, in table order. Grey "
-             "cells are below the Watch level, yellow ones crossed it, orange and red ones crossed the Alert threshold. "
-             "Blank: stopped all day.")
+             f"cells are below the Watch level ({THRESHOLD / 2:.0%}), yellow ones crossed it, orange and red "
+             "ones crossed the Alert threshold. Blank: stopped all day.")
 left, right = st.columns([3, 2], gap="medium")
 with left, C.ui.reveal(4, "heatmap"):
     w = window.assign(day=window["timestamp"].dt.floor("D"))
@@ -397,8 +397,8 @@ with left, C.ui.reveal(4, "heatmap"):
         hovertemplate="<b>%{y}</b><br>%{x|%a %d %b %Y}<br>Max 7-day risk: %{text}<extra></extra>",
         colorbar=dict(thickness=8, len=0.7, outlinewidth=0,
                       orientation="h", x=0, xanchor="left", y=1.01, yanchor="bottom",
-                      tickvals=[0, THRESHOLD / 2, THRESHOLD, 0.5, 1],
-                      ticktext=["0%", f"Watch {THRESHOLD / 2:.0%}", f"Alert {THRESHOLD:.0%}", "50%", "100%"]),
+                      tickangle=0, tickvals=[0, THRESHOLD, 0.5, 1],
+                      ticktext=["0%", f"Alert {THRESHOLD:.0%}", "50%", "100%"]),
     ))
     C.style_fig(fig, height=150 + 17 * len(order))
     fig.update_yaxes(autorange="reversed", tickfont=dict(size=11), dtick=1, showgrid=False)
