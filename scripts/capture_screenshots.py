@@ -212,7 +212,7 @@ def main(names: list[str]) -> None:
             dt = DevTools(ws)
             dt.call("Page.enable")
             dt.call("Runtime.enable")
-            # The faint film grain is noise, which PNG cannot compress: it makes every file about five times larger.
+            # The faint film grain is noise, which PNG cannot compress: it makes the files about three times larger.
             dt.call("Page.addScriptToEvaluateOnNewDocument", source="""addEventListener('DOMContentLoaded', () => {
                 document.head.insertAdjacentHTML('beforeend', '<style>.stApp::after { display: none !important; }</style>');
             })""")
