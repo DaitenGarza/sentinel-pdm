@@ -119,15 +119,29 @@ Every page starts with:
 
 ```python
 import common as C
-C.page_setup("Page title", "🔍")
+C.page_setup("Page title", ":material/troubleshoot:")
 C.require_artifacts()
 ```
 
 `app/common.py` provides cached loaders (`load_predictions(columns)`, `load_clean`, `load_readings`,
 `load_events`, `load_assets`, `load_alerts`, `load_failure_outcomes`, `load_threshold_curve`,
 `load_feature_importance`, `load_metrics`, `load_quality`, `load_model_bundle`), `fleet_snapshot(hour)`,
-formatting (`fmt_hours`, `fmt_money`, `fmt_pct`, `status_badge`), `style_fig(fig)` and colour maps
-(`METHOD_COLORS`, `MODE_COLORS`, `STATUS_COLORS`). Charts use Plotly with the dark template.
+formatting (`fmt_hours`, `fmt_money`, `fmt_pct`, `status_badge`), `style_fig(fig)` and `chart(fig, key)`
+(every chart goes through both) and colour maps (`METHOD_COLORS`, `MODE_COLORS`, `STATUS_COLORS`).
+
+`app/ui/` is the design system, available to pages as `C.ui` (tokens as `C.T`):
+
+| File | Role |
+|---|---|
+| `tokens.py` | colours, spacing, radii, shadows, z-index, easing, durations; emitted as `--sp-*` CSS variables |
+| `styles.css` | the whole stylesheet, including the `prefers-reduced-motion` fallback |
+| `motion.js` | digit roll, text swap, bar glide, hero tilt, success check and confetti; found through `data-*` attributes |
+| `components.py` | HTML building blocks: `title`, `section`, `kpi_band`, `badge`, `fleet_wall`, `priority_cards`, `panel`, `success`, `loading` |
+
+Three rules keep it calm: saturated colour means an abnormal pump; each page has one primary button; entrances play
+once per page visit (`begin_page` sets `is-intro`), so a rerun only moves what changed. Confetti is limited to a
+finished benchmark run and to a pump returning to service after a warned failure. `.streamlit/config.toml` repeats a
+few tokens because Streamlit reads its theme before Python runs; a test checks that they agree.
 
 ## Conventions
 

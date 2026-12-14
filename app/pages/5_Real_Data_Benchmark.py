@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # app/ folder
 import common as C  # noqa: E402
 
-C.page_setup("Real Data Benchmark", "🧪")
+C.page_setup("Real Data Benchmark", ":material/science:")
 C.require_artifacts()
 
 import json  # noqa: E402
@@ -29,7 +29,7 @@ from sentinel_pdm import ai4i as A  # noqa: E402
 FS_COLORS = {"raw": C.METHOD_COLORS["ml"], "physics": C.ACCENT}
 KIND_COLORS = {"measured": C.METHOD_COLORS["ml"], "quality": C.METHOD_COLORS["ml"], "engineered": C.ACCENT}
 KIND_LABELS = {"measured": "Recorded in the file", "quality": "Recorded in the file", "engineered": "Engineered (physics)"}
-FAIL_COLOR = C.METHOD_COLORS["reactive"]   # the project's colour for an unplanned failure
+FAIL_COLOR = C.T.FAILURE
 OK_COLOR = C.MODE_COLORS["none"]
 TYPE_ORDER = ["HDF", "PWF", "OSF", "TWF", "RNF", "none"]
 REQUIRED_KEYS = ("dataset", "protocol", "results", "best", "operating_point", "failure_type_recall",
@@ -43,12 +43,12 @@ def _mtime(path: Path) -> float:
     return path.stat().st_mtime if path.exists() else 0.0
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def _read_json(path: str, mtime: float) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def _read_csv(path: str, mtime: float) -> pd.DataFrame:
     return pd.read_csv(path)
 
@@ -82,6 +82,7 @@ def _offer_run(reason: str) -> None:
                 st.error(str(exc))
                 st.stop()
             status.update(label="Benchmark finished", state="complete")
+        st.session_state["bench_done"] = True
         st.cache_data.clear()
         st.rerun()
     st.stop()
@@ -110,36 +111,53 @@ def _num(x, fmt: str = "{:.3f}") -> str:
 # --------------------------------------------------------------------------------------------
 # page
 # --------------------------------------------------------------------------------------------
-st.title("🧪 Independent benchmark on public data")
-st.caption("Does the physics-first approach behind Sentinel hold up on a dataset this project did not generate? "
-           "Same question, outside data: the UCI AI4I 2020 predictive-maintenance benchmark.")
-
 paths = A.artifact_paths()
-m, imp, oof = _load(paths)
-if not m:
-    _offer_run("The public-data benchmark has not been run yet.")
-if any(k not in m for k in REQUIRED_KEYS):
-    _offer_run("The benchmark results on disk come from an older version of this project. Re-run to refresh them.")
+with C.ui.loading("Reading the benchmark results", "title", "kpis", "chart", key="bench"):
+    m, imp, oof = _load(paths)
+stale = bool(m) and any(k not in m for k in REQUIRED_KEYS)
+if not m or stale:
+    C.ui.title("Test the method on public data", "Does the physics-first approach behind Sentinel hold up on a dataset this "
+               "project did not generate? The UCI AI4I 2020 predictive-maintenance benchmark answers that.")
+    _offer_run("The benchmark results on disk come from an older version of this project. Re-run to refresh them." if stale
+               else "The public-data benchmark has not been run yet.")
 
 ds, proto, res, best = m["dataset"], m["protocol"], m["results"], m["best"]
 op, ceiling = m["operating_point"], m["mechanism_ceiling"]
 raw_best, phys_best = res["raw"][best["raw"]], res["physics"][best["physics"]]
 
 # --- headline ------------------------------------------------------------------------------------
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("PR-AUC, best model", f"{phys_best['pr_auc']:.3f}",
-          delta=f"{phys_best['pr_auc'] - raw_best['pr_auc']:+.3f} vs raw sensors",
-          help="Average precision of the best physics-informed model vs the best raw-sensor model. "
-               f"A random guess scores the failure rate ({ds['failure_rate']:.3f}).")
-k2.metric("Failures caught", C.fmt_pct(op["physics"]["recall"], 1),
-          delta=f"{100 * (op['physics']['recall'] - op['raw']['recall']):+.1f} pts vs raw",
-          help="Recall at the best-F1 alert threshold, out-of-fold.")
-k3.metric("False alarms per 10,000 runs", f"{op['physics']['false_alarms_per_10k']:.0f}",
-          delta=f"{op['physics']['false_alarms_per_10k'] - op['raw']['false_alarms_per_10k']:+.0f} vs raw",
-          delta_color="inverse", help="At the same best-F1 threshold. Each false alarm is an unnecessary stop and inspection.")
-k4.metric("Recall at 90 % precision", C.fmt_pct(phys_best["recall_at_p90"], 0),
-          delta=f"{100 * (phys_best['recall_at_p90'] - raw_best['recall_at_p90']):+.0f} pts vs raw",
-          help="Share of failures caught if at least 9 in 10 alerts must be real failures.")
+gain = phys_best["pr_auc"] - raw_best["pr_auc"]
+C.ui.title("Physics features beat raw sensors on outside data" if gain > 0 else "Raw sensors were enough on outside data",
+           f"The same approach as Sentinel, on {ds['n_rows']:,} machining runs this project did not generate: the UCI AI4I "
+           "2020 predictive-maintenance benchmark.")
+if st.session_state.get("bench_done"):
+    C.ui.success("Benchmark finished", f"{len(m['models'])} models cross-validated on 2 feature sets.", event_id="bench-run",
+                 confetti=True)
+with C.ui.reveal(1, "actions"):
+    if st.button("Score your own data", type="primary", icon=":material/arrow_forward:", icon_position="right", key="rb_score"):
+        st.switch_page("pages/6_Score_Your_Data.py")
+
+
+def _versus_raw(d: float, text: str, lower_is_better: bool = False) -> dict:
+    """Note and colour for a difference from the raw-sensor model."""
+    return dict(note=f"{text} vs raw sensors", trend="" if not d else "good" if (d < 0) == lower_is_better else "bad")
+
+
+d_recall = 100 * (op["physics"]["recall"] - op["raw"]["recall"])
+d_false = op["physics"]["false_alarms_per_10k"] - op["raw"]["false_alarms_per_10k"]
+d_p90 = 100 * (phys_best["recall_at_p90"] - raw_best["recall_at_p90"])
+C.ui.kpi_band([
+    C.ui.kpi("PR-AUC, best model", f"{phys_best['pr_auc']:.3f}", **_versus_raw(gain, f"{gain:+.3f}"),
+             help="Average precision of the best physics-informed model vs the best raw-sensor model. "
+                  f"A random guess scores the failure rate ({ds['failure_rate']:.3f})."),
+    C.ui.kpi("Failures caught", C.fmt_pct(op["physics"]["recall"], 1), **_versus_raw(d_recall, f"{d_recall:+.1f} pts"),
+             help="Recall at the best-F1 alert threshold, out-of-fold."),
+    C.ui.kpi("False alarms per 10,000", f"{op['physics']['false_alarms_per_10k']:.0f}",
+             **_versus_raw(d_false, f"{d_false:+.0f}", lower_is_better=True),
+             help="Per 10,000 runs, at the same best-F1 threshold. Each one is an unnecessary stop and inspection."),
+    C.ui.kpi("Recall at 90 % precision", C.fmt_pct(phys_best["recall_at_p90"], 0), **_versus_raw(d_p90, f"{d_p90:+.0f} pts"),
+             help="Share of failures caught if at least 9 in 10 alerts must be real failures."),
+], key="rb-kpi")
 
 lift = {k: res["physics"][k]["pr_auc"] - res["raw"][k]["pr_auc"] for k in res["raw"]}
 raw_max = max(r["pr_auc"] for r in res["raw"].values())
@@ -149,37 +167,36 @@ lin = res["physics"].get("logreg")
 raw_trees = [r["pr_auc"] for k, r in res["raw"].items() if k != "logreg"]
 tree_spread = max(raw_trees) - min(raw_trees) if len(raw_trees) > 1 else None
 fa_raw, fa_phys = op["raw"]["false_alarms_per_10k"], op["physics"]["false_alarms_per_10k"]
-with st.container(border=True):
-    st.markdown("**What this shows**")
-    lines = [
-        "**Physics features help every model.** PR-AUC lift from adding three engineered inputs: "
-        + ", ".join(f"{m['models'][k]} {v:+.3f}" for k, v in lift.items()) + ".",
-    ]
-    if beats_all_raw:
-        lines.append(
-            f"**Domain knowledge beats a stronger learner.** The best raw-sensor model "
-            f"({m['models'][best['raw']].lower()}, PR-AUC {raw_best['pr_auc']:.3f}) loses to a "
-            f"{m['models'][best['physics']].lower()} given physics features ({phys_best['pr_auc']:.3f})."
-            + (f" Swapping one tree model for another on raw sensors moves PR-AUC by only {tree_spread:.3f}."
-               if tree_spread is not None else "")
-            + (f" A linear model still cannot use the features well ({lin['pr_auc']:.3f}): failures begin at "
-               "thresholds and bands, which need a non-linear learner." if lin and lin["pr_auc"] < phys_best["pr_auc"] - 0.1 else ""))
-    if ceiling.get("recall"):
-        lines.append(
-            f"**Close to the ceiling.** {C.fmt_pct(op['physics']['recall'], 1)} of failures are caught; "
-            f"{C.fmt_pct(ceiling['recall'], 1)} have a deterministic cause visible in a single snapshot. The misses are "
-            "tool-wear and random failures, which the dataset's author generated at random. They are the same kind of "
-            "failure as the precursor-free 'sudden' failures in the pump fleet.")
-    if fa_raw > 0:
-        lines.append(f"**Fewer wasted call-outs.** False alarms drop from {fa_raw:.0f} to {fa_phys:.0f} per 10,000 runs "
-                     f"at the best-F1 threshold ({fa_raw / max(fa_phys, 1e-9):.1f}× fewer)." if fa_phys > 0 else
-                     f"**No false alarms** at the best-F1 threshold (raw sensors: {fa_raw:.0f} per 10,000 runs).")
-    lines.append("This is the same design rule as the pump models, which compute pump head, temperature rise over "
-                 "ambient and a hydraulic-efficiency proxy explicitly rather than leaving the model to discover them.")
-    st.markdown("\n".join(f"- {s}" for s in lines))
+C.ui.section("What this shows")
+lines = [
+    "**Physics features help every model.** PR-AUC lift from adding three engineered inputs: "
+    + ", ".join(f"{m['models'][k]} {v:+.3f}" for k, v in lift.items()) + ".",
+]
+if beats_all_raw:
+    lines.append(
+        f"**Domain knowledge beats a stronger learner.** The best raw-sensor model "
+        f"({m['models'][best['raw']].lower()}, PR-AUC {raw_best['pr_auc']:.3f}) loses to a "
+        f"{m['models'][best['physics']].lower()} given physics features ({phys_best['pr_auc']:.3f})."
+        + (f" Swapping one tree model for another on raw sensors moves PR-AUC by only {tree_spread:.3f}."
+           if tree_spread is not None else "")
+        + (f" A linear model still cannot use the features well ({lin['pr_auc']:.3f}): failures begin at "
+           "thresholds and bands, which need a non-linear learner." if lin and lin["pr_auc"] < phys_best["pr_auc"] - 0.1 else ""))
+if ceiling.get("recall"):
+    lines.append(
+        f"**Close to the ceiling.** {C.fmt_pct(op['physics']['recall'], 1)} of failures are caught; "
+        f"{C.fmt_pct(ceiling['recall'], 1)} have a deterministic cause visible in a single snapshot. The misses are "
+        "tool-wear and random failures, which the dataset's author generated at random. They are the same kind of "
+        "failure as the precursor-free 'sudden' failures in the pump fleet.")
+if fa_raw > 0:
+    lines.append(f"**Fewer wasted call-outs.** False alarms drop from {fa_raw:.0f} to {fa_phys:.0f} per 10,000 runs "
+                 f"at the best-F1 threshold ({fa_raw / max(fa_phys, 1e-9):.1f}× fewer)." if fa_phys > 0 else
+                 f"**No false alarms** at the best-F1 threshold (raw sensors: {fa_raw:.0f} per 10,000 runs).")
+lines.append("This is the same design rule as the pump models, which compute pump head, temperature rise over "
+             "ambient and a hydraulic-efficiency proxy explicitly rather than leaving the model to discover them.")
+st.markdown("\n".join(f"- {s}" for s in lines))
 
 # --- dataset -----------------------------------------------------------------------------------------
-st.subheader("The dataset")
+C.ui.section("The dataset")
 c1, c2 = st.columns([2, 1], gap="large")
 with c1:
     st.markdown(
@@ -197,7 +214,7 @@ with c1:
         ("RNF", "Random", "0.1 % chance per run, independent of the process", "No"),
     ], columns=["Code", "Failure type", "Published mechanism", "In one snapshot?"])
     mech.insert(2, "Failures", [on_fail.get(c) for c in mech["Code"]])
-    st.dataframe(mech, hide_index=True, width="stretch",
+    st.dataframe(mech, hide_index=True, width="stretch", row_height=40,
                  column_config={
                      "Code": st.column_config.TextColumn(width=50),
                      "Failure type": st.column_config.TextColumn(width=112),
@@ -215,8 +232,7 @@ with c2:
         "**About \"real\" data.** UCI publishes AI4I 2020 as a synthetic dataset that “reflects real predictive "
         "maintenance data encountered in industry”, because real failure data is rarely publishable. What matters "
         "here is that it was built by an independent researcher, with documented failure physics. It tests the "
-        "method on data this project had no hand in.",
-        icon=":material/info:",
+        "method on data this project had no hand in."
     )
     st.markdown(
         f"**Citation.** {ds['citation']}  \n"
@@ -225,7 +241,7 @@ with c2:
     )
 
 # --- results -------------------------------------------------------------------------------------------
-st.subheader("Raw sensors vs physics-informed features")
+C.ui.section("Raw sensors vs physics-informed features")
 st.caption(
     f"Target: *Machine failure*. Stratified {proto['n_splits']}-fold cross-validation × {proto['n_repeats']} repeats; "
     "every model and feature set sees the same folds. Raw = the five measured variables + product quality; "
@@ -243,14 +259,14 @@ for fs in ("raw", "physics"):
 _add_random_guess(fig, ds["failure_rate"])
 fig.update_layout(barmode="group", bargap=0.3, bargroupgap=0.06, yaxis_title="PR-AUC (average precision)",
                   yaxis_range=[0, 1.08], legend_title_text="")
-st.plotly_chart(C.style_fig(fig, height=360), width="stretch")
+C.chart(C.style_fig(fig, height=360), "rb_scores")
 
 rows = []
 for fs in ("raw", "physics"):
     for k in models:
         r = res[fs][k]
         rows.append({
-            "Features": _fs_label(m, fs), "Model": m["models"][k] + (" ★" if best[fs] == k else ""),
+            "Features": _fs_label(m, fs), "Model": m["models"][k] + (" (best)" if best[fs] == k else ""),
             "ROC-AUC": r["roc_auc"], "PR-AUC": r["pr_auc"], "PR-AUC sd": r["pr_auc_std"],
             "F1 (best threshold)": r["f1_best"], "F1 (threshold from other folds)": r["f1_xfit"],
             "Caught at ≥ 90 % precision": 100 * r["recall_at_p90"] if r["p90_reached"] else None,
@@ -258,7 +274,7 @@ for fs in ("raw", "physics"):
         })
 table = pd.DataFrame(rows)
 st.dataframe(
-    table, hide_index=True, width="stretch",
+    table, hide_index=True, width="stretch", row_height=40,
     column_config={
         **{c: st.column_config.NumberColumn(format="%.3f") for c in
            ("ROC-AUC", "PR-AUC", "PR-AUC sd", "F1 (best threshold)", "F1 (threshold from other folds)")},
@@ -270,16 +286,15 @@ st.dataframe(
     },
 )
 st.caption(
-    f"Mean over {proto['n_repeats']} repeats; ★ = best model of each feature set by PR-AUC. PR-AUC is the headline "
+    f"Mean over {proto['n_repeats']} repeats; (best) marks the best model of each feature set by PR-AUC. PR-AUC is the headline "
     f"metric because only {C.fmt_pct(ds['failure_rate'], 1)} of runs fail: ROC-AUC looks excellent for every model "
     "and hides the false alarms. *F1 (best threshold)* picks the threshold with hindsight; *F1 (threshold from other "
     "folds)* sets it on the other folds first, which is what a deployed system would achieve."
 )
 
 # --- PR curves + failure-type recall ---------------------------------------------------------------------------
-left, right = st.columns(2, gap="large")
+left, right = st.columns(2, gap="medium")
 with left:
-    st.markdown("**Precision-recall of the best models**")
     if oof.empty or not {"machine_failure", "prob_raw", "prob_physics"} <= set(oof.columns):
         st.warning("Out-of-fold predictions (ai4i_oof.csv) are missing. Re-run the benchmark to draw the curves.")
     else:
@@ -297,16 +312,17 @@ with left:
             i = int(np.argmax(f1))
             _, t_best = A.best_f1(y, p)   # same threshold rule as the benchmark itself
             fig.add_scatter(x=[rec[i]], y=[prec[i]], mode="markers", showlegend=False,
-                            marker=dict(color=FS_COLORS[fs], size=11, line=dict(color="#0f1117", width=2)),
+                            marker=dict(color=FS_COLORS[fs], size=11, line=dict(color=C.T.SURFACE_1, width=2)),
                             hovertemplate=(f"best-F1 point ({_fs_label(m, fs)})<br>threshold {t_best:.2f}<br>"
                                            "recall %{x:.1%}<br>precision %{y:.1%}<extra></extra>"))
         if ceiling.get("recall"):
             fig.add_vline(x=ceiling["recall"], line_dash="dash", line_color=OK_COLOR,
-                          annotation_text="mechanism ceiling", annotation_position="bottom left")
+                          annotation_text="mechanism ceiling", annotation_position="bottom left", annotation_yshift=18)
         _add_random_guess(fig, ds["failure_rate"])
-        fig.update_layout(xaxis_title="Recall (share of failures caught)", yaxis_title="Precision (share of alerts that are real)",
+        fig.update_layout(title="Precision-recall of the best models",
+                          xaxis_title="Recall (share of failures caught)", yaxis_title="Precision (share of alerts that are real)",
                           xaxis_tickformat=".0%", yaxis_tickformat=".0%", yaxis_range=[0, 1.04], xaxis_range=[0, 1.01])
-        st.plotly_chart(C.style_fig(fig, height=420), width="stretch")
+        C.chart(C.style_fig(fig, height=420), "rb_pr")
         st.caption(f"Best models: {m['models'][best['raw']].lower()} on raw sensors, "
                    f"{m['models'][best['physics']].lower()} on physics-informed features. Out-of-fold probabilities "
                    "of the first CV repeat; dots mark the best-F1 operating point. Right of the dashed line, the "
@@ -314,7 +330,6 @@ with left:
                    "precision collapses for every model.")
 
 with right:
-    st.markdown("**Which failures are caught? Recall by type at the best-F1 threshold**")
     ftr = m["failure_type_recall"]
     types = [t for t in TYPE_ORDER if t in ftr["physics"]["types"]]
     cats = [f"{A.FAILURE_TYPE_LABELS[t]}<br>{t if t != 'none' else 'no flag'} · n={ftr['physics']['types'][t]['n']}"
@@ -329,27 +344,26 @@ with right:
     n_pred = sum(A.PREDICTABLE_TYPES[t] for t in types)
     if n_pred < len(types):
         fig.add_hrect(y0=n_pred - 0.5, y1=len(types) - 0.5, fillcolor=OK_COLOR, opacity=0.12, line_width=0)
-    fig.update_layout(barmode="group", bargap=0.2, xaxis_tickformat=".0%", xaxis_range=[0, 1.14],
+    fig.update_layout(title="Failures caught, by type", barmode="group", bargap=0.2, xaxis_tickformat=".0%", xaxis_range=[0, 1.14],
                       xaxis_title="Share of failures caught", legend_title_text="",
                       yaxis=dict(autorange="reversed", automargin=True))
-    st.plotly_chart(C.style_fig(fig, height=420), width="stretch")
-    st.caption("Physics features mainly close the gap on power and overstrain failures, whose boundaries are curves "
+    C.chart(C.style_fig(fig, height=420), "rb_types")
+    st.caption("At the best-F1 threshold. Physics features mainly close the gap on power and overstrain failures, whose boundaries are curves "
                "in the raw torque-speed and wear-torque planes. Shaded: failures with no snapshot signature. Tool-wear "
                "and random failures stay near zero for both: as in a plant, they call for a policy (replace tools "
                "before 200 min), not a predictor.")
 
 # --- permutation importance ---------------------------------------------------------------------------------
-st.subheader("What the models rely on")
+C.ui.section("What the models rely on")
 if imp.empty:
     st.warning("Permutation importance (ai4i_importance.csv) is missing. Re-run the benchmark to show it.")
 else:
-    cols = st.columns(2, gap="large")
+    cols = st.columns(2, gap="medium")
     for col, fs in zip(cols, ("raw", "physics")):
         sub = imp[imp["feature_set"] == fs].sort_values("importance")
         with col:
-            st.markdown(f"**{_best_label(m, fs)}**")
             if sub.empty:
-                st.caption("No importance rows for this feature set.")
+                st.caption(f"No importance rows for {_best_label(m, fs)}.")
                 continue
             fig = go.Figure()
             for kind in dict.fromkeys(KIND_LABELS[k] for k in sub["kind"]):
@@ -358,9 +372,9 @@ else:
                             marker_color=KIND_COLORS[part["kind"].iloc[0]],
                             error_x=dict(type="data", array=part["std"], thickness=1.2, width=3),
                             hovertemplate="%{y}<br>PR-AUC drop %{x:.3f}<extra></extra>")
-            fig.update_layout(xaxis_title="PR-AUC drop when shuffled", barmode="overlay", legend_title_text="",
+            fig.update_layout(title=_best_label(m, fs), xaxis_title="PR-AUC drop when shuffled", barmode="overlay", legend_title_text="",
                               yaxis=dict(categoryorder="array", categoryarray=sub["label"].tolist(), automargin=True))
-            st.plotly_chart(C.style_fig(fig, height=330), width="stretch")
+            C.chart(C.style_fig(fig, height=350), f"rb_importance_{fs}")
     st.caption(
         "Permutation importance on held-out folds: how much PR-AUC falls when one input is shuffled (product quality "
         "is shuffled as one input). The raw-sensor model needs every column at once to reconstruct the mechanisms; the "
@@ -370,7 +384,7 @@ else:
     )
 
 # --- engineered features explained -------------------------------------------------------------------------------
-st.subheader("The engineered features")
+C.ui.section("The engineered features")
 FORMULAS = [
     (r"\Delta T = T_\mathrm{process} - T_\mathrm{air}",
      "**Temperature rise** (K). Heat leaves the cutting zone through this gradient. Below 8.6 K at low speed "
@@ -401,7 +415,7 @@ else:
                           hovertemplate=f"{xlab} %{{x}}<br>{ylab} %{{y}}<extra></extra>")
         fig.add_scattergl(x=oof.loc[hit, x], y=oof.loc[hit, y], mode="markers",
                           name=f"{A.FAILURE_TYPE_LABELS[flag]} failure ({flag}, n={int(hit.sum())})",
-                          marker=dict(color=FAIL_COLOR, size=8, line=dict(color="#0f1117", width=1)),
+                          marker=dict(color=FAIL_COLOR, size=8, line=dict(color=C.T.SURFACE_1, width=1)),
                           hovertemplate=f"{flag}<br>{xlab} %{{x}}<br>{ylab} %{{y}}<extra></extra>")
         fig.update_layout(xaxis_title=xlab, yaxis_title=ylab)
         return fig
@@ -412,11 +426,11 @@ else:
         # Shape opacity would fade the outline along with the fill; a translucent fill keeps the
         # dashed boundary visible.
         fig.add_shape(type="rect", x0=oof["speed_rpm"].min(), x1=1380, y0=oof["temp_diff_K"].min() - 0.1, y1=8.6,
-                      line=dict(color=FAIL_COLOR, dash="dash", width=1.5), fillcolor="rgba(239, 68, 68, 0.08)",
+                      line=dict(color=FAIL_COLOR, dash="dash", width=1.5), fillcolor=C.T.rgba(C.T.FAILURE, 0.08),
                       layer="below")
         fig.add_annotation(x=1380, y=8.6, text="ΔT < 8.6 K and n < 1380 rpm", showarrow=False, xanchor="left",
-                           yanchor="bottom", xshift=4, font=dict(size=12), bgcolor="rgba(15, 17, 23, 0.85)")
-        st.plotly_chart(C.style_fig(fig, height=420), width="stretch")
+                           yanchor="bottom", xshift=4, font=dict(size=12), bgcolor=C.T.rgba(C.T.SURFACE_1, 0.85))
+        C.chart(C.style_fig(fig, height=420), "rb_hdf")
         st.caption("In raw tags this boundary spans three columns (two temperatures and speed). With ΔT it becomes a "
                    "rectangle in two, which a tree learns in two splits.")
     with t_pwf:
@@ -428,7 +442,7 @@ else:
             fig.add_annotation(x=n_grid[-1], y=watts * 60 / (2 * np.pi * n_grid[-1]), text=f"{watts:,} W",
                                showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=12))
         fig.update_yaxes(range=[0, oof["torque_Nm"].max() * 1.05])
-        st.plotly_chart(C.style_fig(fig, height=420), width="stretch")
+        C.chart(C.style_fig(fig, height=420), "rb_pwf")
         st.caption("Power failures lie outside the band between two constant-power hyperbolas. No single threshold on "
                    "torque or on speed separates them, but one engineered feature (power) does.")
     with t_osf:
@@ -440,7 +454,7 @@ else:
             fig.add_annotation(x=w_grid[-1], y=limit / w_grid[-1], text=f"{grade}: {limit:,}", showarrow=False,
                                xanchor="left", font=dict(size=11))
         fig.update_yaxes(range=[0, oof["torque_Nm"].max() * 1.05])
-        st.plotly_chart(C.style_fig(fig, height=420), width="stretch")
+        C.chart(C.style_fig(fig, height=420), "rb_osf")
         st.caption("Overstrain failures sit above constant wear × torque curves whose level depends on product quality "
                    "(L / M / H), which is why the quality grade is an input in both feature sets.")
     with t_twf:
@@ -455,7 +469,7 @@ else:
         fig.add_vrect(x0=200, x1=240, fillcolor=FAIL_COLOR, opacity=0.08, line_width=0,
                       annotation_text="200-240 min window", annotation_position="top left")
         fig.update_layout(barmode="overlay", xaxis_title="Tool wear (min)", yaxis_title="Runs", yaxis_type="log")
-        st.plotly_chart(C.style_fig(fig, height=420), width="stretch")
+        C.chart(C.style_fig(fig, height=420), "rb_twf")
         st.caption(f"{int(in_window.sum()):,} runs reached the 200-240 min window, but only {int((twf & in_window).sum())} "
                    "ended in a tool-wear failure (log scale). A snapshot can flag the window, not the failure. That is "
                    "why no model catches TWF, and why plants manage tool life with a replacement interval.")

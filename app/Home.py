@@ -17,17 +17,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[0]))  # app/ folder
 import common as C
 
-C.page_setup("Fleet Overview", "🛡️")
+C.page_setup("Fleet Overview", ":material/grid_view:")
 C.require_artifacts()
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import plotly.graph_objects as go  # noqa: E402
 import streamlit as st  # noqa: E402
+from streamlit.errors import StreamlitPageNotFoundError  # noqa: E402
 
 ASSET_PAGE = "pages/1_Asset_Detail.py"
 ELEVATED = ("Critical", "Alert", "Watch")
-STATUS_ICON = {"Critical": "🔴", "Alert": "🟠", "Watch": "🟡", "Normal": "🟢", "Offline": "⚫"}
 HEATMAP_DAYS = 30
 ALERT_LOOKBACK_H = 30 * 24
 
@@ -92,30 +92,34 @@ def _set_as_of(hour: int, last: int) -> None:
     _sync_widgets(hour)
 
 
-def as_of_picker(last: int) -> int:
-    """Date + hour selector with day-step buttons. Returns the as-of hour index (0..last)."""
+def current_as_of(last: int) -> int:
+    """The as-of hour index (0..last), with the date and hour widgets brought in line with it."""
     hour = int(np.clip(st.session_state.get("as_of_hour", last), 0, last))
     st.session_state["as_of_hour"] = hour
     if (st.session_state.get("home_asof_date") is None
             or _hour_of(st.session_state["home_asof_date"], st.session_state.get("home_asof_hod", 0)) != hour):
         _sync_widgets(hour)  # first visit, or the hour was changed on another page
+    return hour
 
+
+def as_of_picker(last: int, hour: int) -> None:
+    """Replay controls behind one button: most visits look at the live fleet and never need them."""
     def on_pick() -> None:
         _set_as_of(_hour_of(st.session_state["home_asof_date"], st.session_state["home_asof_hod"]), last)
 
-    c_date, c_hod, c_back, c_fwd, c_now = st.columns([2.2, 1.2, 1, 1, 1], vertical_alignment="bottom")
-    c_date.date_input("As of", key="home_asof_date", min_value=START.date(),
-                      max_value=C.hour_to_timestamp(last).date(), format="YYYY-MM-DD", on_change=on_pick,
-                      help="Replay the fleet at any past date. Every panel only uses data up to this hour.")
-    c_hod.selectbox("Hour", list(range(24)), key="home_asof_hod", format_func=lambda h: f"{h:02d}:00",
-                    on_change=on_pick)
-    c_back.button("◀ 1 day", on_click=_set_as_of, args=(hour - 24, last), disabled=hour == 0,
-                  width="stretch")
-    c_fwd.button("1 day ▶", on_click=_set_as_of, args=(hour + 24, last), disabled=hour >= last,
-                 width="stretch")
-    c_now.button("Now", on_click=_set_as_of, args=(last, last), disabled=hour >= last, type="primary",
-                 width="stretch")
-    return int(st.session_state["as_of_hour"])
+    label = f"{'Live' if hour >= last else 'Replay'}: {C.hour_to_timestamp(hour):%d %b, %H:%M}"
+    with st.popover(label, icon=":material/history:", width="stretch", key="swap-asof"):
+        st.caption("Replay the fleet at any past hour. Every panel uses only the data known at that time.")
+        c_date, c_hod = st.columns([3, 2])
+        c_date.date_input("Date", key="home_asof_date", min_value=START.date(),
+                          max_value=C.hour_to_timestamp(last).date(), format="YYYY-MM-DD", on_change=on_pick)
+        c_hod.selectbox("Hour", list(range(24)), key="home_asof_hod", format_func=lambda h: f"{h:02d}:00",
+                        on_change=on_pick)
+        c_back, c_fwd = st.columns(2)
+        c_back.button("Back 1 day", on_click=_set_as_of, args=(hour - 24, last), disabled=hour == 0, width="stretch")
+        c_fwd.button("Forward 1 day", on_click=_set_as_of, args=(hour + 24, last), disabled=hour >= last, width="stretch")
+        st.button("Return to live", on_click=_set_as_of, args=(last, last), disabled=hour >= last, width="stretch",
+                  icon=":material/update:")
 
 
 # --------------------------------------------------------------------------------------------
@@ -154,203 +158,232 @@ def mode_text(row: pd.Series) -> str:
     return f"{C.MODE_SHORT[mode]} ({prob:.0%})"
 
 
+def mode_name(row: pd.Series) -> str:
+    """What is developing, in words; a Watch raised by MSPC alone may have no clear mode yet."""
+    mode = row.get("pred_mode", "none")
+    return C.MODE_LABELS[mode] if mode in C.FAILURE_MODES else "Unusual behaviour, no clear mode yet"
+
+
+def number_word(n: int) -> str:
+    words = ("No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten")
+    return words[n] if n < len(words) else str(n)
+
+
+def hero_text(first: pd.Series, live: bool, ts: pd.Timestamp, days_back: float) -> str:
+    """One sentence on the pump to look at first, one on how current the picture is (HTML)."""
+    if first["status"] in ELEVATED:
+        mode = first.get("pred_mode", "none")
+        cause = f"{C.MODE_SHORT[mode].lower()} is the likely cause" if mode in C.FAILURE_MODES else "the cause is not clear yet"
+        life = f" and about {C.fmt_hours(first['rul_p50'])} of life left" if first["rul_p50"] < 720 else ""
+        text = (f"Start with <b>{C.ui.esc(first['asset_id'])}</b>: {cause}, with a {C.fmt_pct(first['risk'])} risk of "
+                f"failure within 7 days{life}.")
+    else:
+        text = f"The highest 7-day failure risk in the fleet is {C.fmt_pct(first['risk'])}, on <b>{C.ui.esc(first['asset_id'])}</b>."
+    return text + (f" Latest historian hour: {fmt_ts(ts)}." if live else
+                   f" This is the fleet as it looked on {fmt_ts(ts)}, {days_back:.1f} days before the latest data.")
+
+
+def wall_rows(snap: pd.DataFrame) -> list[tuple[str, list[dict]]]:
+    """Pumps grouped by process unit, in tag order, for the fleet wall."""
+    units = snap["unit"] if "unit" in snap else pd.Series("Fleet", index=snap.index)
+    rows = []
+    for unit, g in snap.assign(_unit=units.fillna("Other")).groupby("_unit", sort=True):
+        pumps = []
+        for _, r in g.sort_values("asset_id").iterrows():
+            state = r["status"] + (f", {r['risk']:.0%} risk" if np.isfinite(r["risk"]) else "")
+            pumps.append({"id": r["asset_id"], "status": r["status"], "risk": float(r["risk"]),
+                          "tip": f"{r['asset_id']} {r.get('service', '')}: {state}"})
+        rows.append((str(unit).split(" ", 1)[-1], pumps))
+    return rows
+
+
 def fleet_table(snap: pd.DataFrame) -> pd.DataFrame:
-    """The control-room table. Kept to what decides the next action, so it fits a laptop screen
-    without scrolling sideways: the process unit is in the asset tag (P-5xx = U-500) and the
-    chart below the table, the MSPC statistic is on the asset page. The free-text drivers come
+    """The control-room table, ordered by what decides the next action. The process unit is in the
+    asset tag (P-5xx = U-500) and the MSPC statistic is on the asset page. The free-text drivers come
     last, so that is the only column that can be cut short (the full text shows on hover)."""
     running = snap["running"].eq(1)
     return pd.DataFrame({
         "Asset": snap["asset_id"],
+        "Status": [[s] for s in snap["status"]],
+        "Risk (7 d)": (100 * snap["risk"]).where(running).round(1),
+        "RUL P50 (P10 – P90)": snap.apply(rul_text, axis=1) if len(snap) else pd.Series(dtype=str),
+        "Likely failure mode": snap.apply(mode_text, axis=1) if len(snap) else pd.Series(dtype=str),
         "Service": snap.get("service", pd.Series("", index=snap.index)),
         "Crit.": snap.get("criticality", pd.Series("", index=snap.index)),
-        "Status": [f"{STATUS_ICON.get(s, '')} {s}" for s in snap["status"]],
-        "Risk (7 d)": (100 * snap["risk"]).where(running).round(1),
-        "RUL P50 (P10 – P90)": snap.apply(rul_text, axis=1),
-        "Likely failure mode": snap.apply(mode_text, axis=1),
         "Split": np.where(snap["split"].eq("test"), "Held-out", "Training"),
         "Top drivers": [C.drivers_text(r, n=2) if r["running"] == 1 else "-" for _, r in snap.iterrows()],
     })
 
 
 def risk_colorscale(threshold: float) -> list[list]:
-    """Heatmap colours that line up with the status bands: calm greens below Watch, then the
-    Watch / Alert status colours, deepening to red as the risk climbs."""
+    """Heatmap colours that line up with the status bands: neutral below Watch, so quiet pumps
+    recede, then the Watch / Alert status colours, deepening to red as the risk climbs."""
     watch = threshold / 2
     eps = 1e-4
     sc = C.STATUS_COLORS
     return [
-        [0.0, "#12241a"], [watch - eps, "#2f7d46"],
+        [0.0, C.T.SURFACE_2], [watch - eps, C.T.STATUS_COLORS["Offline"]],
         [watch, sc["Watch"]], [threshold - eps, sc["Watch"]],
-        [threshold, sc["Alert"]], [min(threshold + 0.35, 0.95), sc["Critical"]], [1.0, "#8b0f12"],
+        [threshold, sc["Alert"]], [min(threshold + 0.35, 0.95), sc["Critical"]], [1.0, sc["Critical"]],
     ]
 
 
 # --------------------------------------------------------------------------------------------
-# page
+# page: data
 # --------------------------------------------------------------------------------------------
-LAST = latest_hour(RUN_ID)
+with C.ui.loading("Reading the latest fleet predictions", "hero", "kpis", "cards", key="home"):
+    LAST = latest_hour(RUN_ID)
+    as_of = current_as_of(LAST)
+    as_of_ts = C.hour_to_timestamp(as_of)
+    live = as_of >= LAST
+    snap = snapshot(as_of, RUN_ID)
+    window = risk_window(as_of, HEATMAP_DAYS, RUN_ID)
+    trend = fleet_trend(window, as_of, HEATMAP_DAYS)
+    prev = snapshot(as_of - 24, RUN_ID) if as_of >= 24 else None
 
-st.title("🛡️ Fleet Overview")
-st.markdown(
-    "Sentinel watches **48 centrifugal process pumps** around the clock. It forecasts which ones are likely "
-    "to fail in the next 7 days, how much life they have left and *why*.  \n"
-    "That turns breakdowns into planned repairs. It combines gradient-boosted models of failure risk, remaining "
-    "life and failure mode with multivariate statistical process control (MSPC)."
-)
-
-as_of = as_of_picker(LAST)
-as_of_ts = C.hour_to_timestamp(as_of)
-if as_of >= LAST:
-    st.caption(f"🟢 **Live view.** Latest historian hour: {fmt_ts(as_of_ts)}.")
-else:
-    days_back = (LAST - as_of) / 24
-    st.caption(f"⏪ **Replay.** The fleet as it looked on {fmt_ts(as_of_ts)}, {days_back:.1f} days before the "
-               "latest data. Nothing after this hour is used.")
-
-snap = snapshot(as_of, RUN_ID)
 if snap.empty:
-    st.warning("No predictions exist for this hour. Pick another date.")
+    C.ui.title("No predictions for this hour")
+    st.warning("The historian has no scored data here. Pick another date, or go back to the latest hour.")
+    as_of_picker(LAST, as_of)
     st.stop()
-window = risk_window(as_of, HEATMAP_DAYS, RUN_ID)
-trend = fleet_trend(window, as_of, HEATMAP_DAYS)
-prev = snapshot(as_of - 24, RUN_ID) if as_of >= 24 else None
 
-# ---------------- KPI row ----------------
 running = snap["running"].eq(1)
 counts = snap["status"].value_counts()
-prev_counts = prev["status"].value_counts() if prev is not None else None
-expected = float(np.nansum(snap.loc[running, "risk"]))
+urgent = snap[snap["status"].isin(["Critical", "Alert"])]
+watch = snap[snap["status"].eq("Watch")]
+elevated = snap[snap["status"].isin(ELEVATED)]
+
+# --------------------------------------------------------------------------------------------
+# page: what needs doing, and the one button that starts it
+# --------------------------------------------------------------------------------------------
+left, right = st.columns([5, 7], gap="large", vertical_alignment="center")
+with left:
+    first = elevated.iloc[0] if len(elevated) else snap[running].iloc[0] if running.any() else snap.iloc[0]
+    if len(urgent):
+        headline = f"{number_word(len(urgent))} pump{'s' if len(urgent) != 1 else ''} need{'s' if len(urgent) == 1 else ''} a repair plan"
+    elif len(watch):
+        headline = f"No alerts, {number_word(len(watch)).lower()} pump{'s' if len(watch) != 1 else ''} to watch"
+    else:
+        headline = "Every running pump is healthy"
+    C.ui.title(headline, hero_text(first, live, as_of_ts, (LAST - as_of) / 24))
+    with C.ui.reveal(1, "actions"):
+        c_go, c_time = st.columns([1, 1], vertical_alignment="center")
+        if c_go.button(f"Inspect {first['asset_id']}", type="primary", width="stretch", key="home_inspect",
+                       icon=":material/arrow_forward:", icon_position="right"):
+            st.session_state["asset_id"] = str(first["asset_id"])
+            st.switch_page(ASSET_PAGE)
+        with c_time:
+            as_of_picker(LAST, as_of)
+with right, C.ui.reveal(2, "wall"):
+    C.ui.fleet_wall(wall_rows(snap))
+
+# --------------------------------------------------------------------------------------------
+# page: key figures
+# --------------------------------------------------------------------------------------------
 econ = METRICS.get("test", {}).get("economics", {})
 cost_each = float(econ.get("hybrid", econ.get("reactive", {})).get("unplanned_cost_each", np.nan))
-event = METRICS.get("test", {}).get("event", {}).get("hybrid", {})
-
-
-def _delta(status: str) -> int | None:
-    if prev_counts is None:
-        return None
-    return int(counts.get(status, 0) - prev_counts.get(status, 0))
+expected = float(np.nansum(snap.loc[running, "risk"]))
+prev_counts = prev["status"].value_counts() if prev is not None else None
 
 
 def _spark(col: str) -> list[float] | None:
     return trend[col].astype(float).tolist() if len(trend) > 1 else None
 
 
-# Two rows of four: the fleet right now, then what it means (exposure and the validated track
-# record). Seven cards in one row truncate their labels and values on a laptop screen.
-k = [*st.columns(4), *st.columns(4)]
-k[0].metric("Pumps running", f"{int(running.sum())} / {len(snap)}", chart_data=_spark("running"),
-            chart_type="area", height="stretch",
-            help="Pumps with the motor running at the as-of hour. Stopped pumps (repair, PM, process outage) are "
-                 "Offline and not scored.")
-for col, status in zip(k[1:4], ("Critical", "Alert", "Watch")):
-    col.metric(status, int(counts.get(status, 0)), delta=_delta(status), delta_color="inverse",
-               delta_description="vs 24 h ago" if prev_counts is not None else None,
-               chart_data=_spark(status.lower()), chart_type="area", height="stretch",
-               help={"Critical": "Alert with median remaining life of 72 h or less: plan intervention within 24-48 h.",
-                     "Alert": f"Hybrid 7-day failure risk at or above the cost-optimal threshold ({THRESHOLD:.0%}).",
-                     "Watch": f"Risk above {THRESHOLD / 2:.0%} (half the threshold) or MSPC beyond 1.5x its "
-                              "control limit: watch the trend more closely."}[status])
-prev_expected = float(np.nansum(prev.loc[prev["running"].eq(1), "risk"])) if prev is not None else None
-expected_spark = _spark("expected")
-exp_delta = round(expected - prev_expected, 2) if prev_expected is not None else None
-k[4].metric("Expected failures, 7 d", f"{expected:.2f}", delta=exp_delta, delta_color="inverse",
-            delta_description="vs 24 h ago" if exp_delta is not None else None,
-            chart_data=expected_spark, chart_type="area", height="stretch",
-            help="Sum of every running pump's 7-day failure probability: how many breakdowns to expect "
-                 "this week if nothing is done.")
-if np.isfinite(cost_each):
-    cost_delta = exp_delta * cost_each if exp_delta is not None else None
-    k[5].metric("Cost exposure, 7 d", C.fmt_money(expected * cost_each),
-                delta=(("+" if cost_delta >= 0 else "-") + C.fmt_money(abs(cost_delta))) if cost_delta else None,
-                delta_color="inverse", chart_type="area", height="stretch",
-                delta_description="vs 24 h ago" if cost_delta else None,
-                chart_data=[v * cost_each for v in expected_spark] if expected_spark else None,
-                help=f"Expected failures x {C.fmt_money(cost_each)} per unplanned failure (repair, secondary "
-                     "damage and lost production, from the cost model).")
-if event:
-    n_test = METRICS.get("data", {}).get("n_test_assets", 16)
-    missed = int(event.get("failures", 0) - event.get("caught", 0))
-    missed_sudden = int(event.get("failures", 0) - event.get("predictable_failures", 0))
-    k[6].metric(
-        "Failures caught (held-out)", f"{event.get('caught', 0)} / {event.get('failures', 0)}",
-        delta=f"{event.get('false_alarms', 0)} false alarms", delta_color="off", delta_arrow="off",
-        height="stretch",
-        help=f"On {n_test} pumps the models never saw, {event.get('caught', 0)} of {event.get('failures', 0)} "
-             f"failures got a usable warning. {missed} were missed, {min(missed, missed_sudden)} of them sudden "
-             "failures with no precursor.",
-    )
-    savings_pct = float(econ.get("hybrid", {}).get("savings_pct", np.nan))
-    k[7].metric(
-        "Median warning (held-out)", C.fmt_hours(event.get("median_lead_h") or np.nan),
-        delta=f"{savings_pct:.0f}% lower maintenance cost" if np.isfinite(savings_pct) else None,
-        delta_color="off", delta_arrow="off", height="stretch",
-        help=f"Median time from the first alert to the breakdown on the {n_test} held-out pumps: the window to "
-             "plan the repair. Cost saving is versus run-to-failure (see Maintenance Economics).",
-    )
+def _status_kpi(status: str, help_text: str) -> dict:
+    n = int(counts.get(status, 0))
+    if prev_counts is None:
+        note, direction = "", ""
+    else:
+        d = n - int(prev_counts.get(status, 0))
+        note = f"{d:+d} vs 24 h ago" if d else "Same as 24 h ago"
+        direction = "bad" if d > 0 else "good" if d < 0 else ""
+    return C.ui.kpi(status, str(n), note, trend=direction, help=help_text, spark=_spark(status.lower()),
+                    status=status if n else "")
 
-# ---------------- fleet table ----------------
-st.subheader("Fleet status")
-c_filter, c_hint = st.columns([2, 3], vertical_alignment="center")
-view = c_filter.segmented_control("Show", ["All pumps", "Needs attention", "Held-out test pumps"],
-                                  default="All pumps", key="home_view", label_visibility="collapsed")
-c_hint.caption("Riskiest first. **Click a row** to open that pump's detail page. Held-out test pumps were never "
-               "seen by the models; training pumps show out-of-fold scores.")
+
+exposure = "in 7 days" + (f", {C.fmt_money(expected * cost_each)} exposure" if np.isfinite(cost_each) else "")
+C.ui.kpi_band([
+    _status_kpi("Critical", "Alert with median remaining life of 72 h or less: plan intervention within 24-48 h."),
+    _status_kpi("Alert", f"Hybrid 7-day failure risk at or above the cost-optimal threshold ({THRESHOLD:.0%})."),
+    _status_kpi("Watch", f"Risk above {THRESHOLD / 2:.0%} (half the threshold) or MSPC beyond 1.5x its control limit: "
+                         "watch the trend more closely."),
+    C.ui.kpi("Pumps running", f"{int(running.sum())} / {len(snap)}", f"{int((~running).sum())} stopped, not scored",
+             help="Pumps with the motor running at the as-of hour. Stopped pumps (repair, PM, process outage) are "
+                  "Offline and not scored.", spark=_spark("running")),
+    C.ui.kpi("Expected failures", f"{expected:.2f}", exposure, spark=_spark("expected"),
+             help="Sum of every running pump's 7-day failure probability: how many breakdowns to expect this week if "
+                  "nothing is done." + (f" Exposure multiplies it by {C.fmt_money(cost_each)} per unplanned failure (repair, "
+                                        "secondary damage and lost production, from the cost model)."
+                                        if np.isfinite(cost_each) else "")),
+], key="home-kpi")
+
+# --------------------------------------------------------------------------------------------
+# page: act on these first
+# --------------------------------------------------------------------------------------------
+if len(elevated) > 1:
+    C.ui.section("Act on these first", "Ranked by severity, then by failure risk.")
+    C.ui.priority_cards([
+        {"id": r["asset_id"], "status": r["status"], "service": r.get("service", ""), "mode": mode_name(r),
+         "risk": C.fmt_pct(r["risk"]), "life": short_hours(r["rul_p50"])}
+        for _, r in elevated.head(3).iterrows()])
+
+# --------------------------------------------------------------------------------------------
+# page: fleet table
+# --------------------------------------------------------------------------------------------
+C.ui.section("Fleet status", "Riskiest first. Select a row to open that pump.")
+view = st.segmented_control("Show", ["All pumps", "Needs attention", "Held-out test pumps"], default="All pumps",
+                            key="home_view", label_visibility="collapsed")
 shown = snap
 if view == "Needs attention":
-    shown = snap[snap["status"].isin(ELEVATED)]
+    shown = elevated
 elif view == "Held-out test pumps":
     shown = snap[snap["split"].eq("test")]
-shown = shown.reset_index(drop=True)
-table = fleet_table(shown)
+table = fleet_table(shown.reset_index(drop=True))
 
 if table.empty:
     st.success("No pump needs attention at this hour. Every running pump is Normal.")
 else:
-    event_sel = st.dataframe(
-        table, hide_index=True, key="fleet_table", on_select="rerun", selection_mode="single-row",
-        height=min(38 + 35 * len(table), 460),
-        column_config={
-            "Asset": st.column_config.TextColumn(pinned=True, width=72),
-            "Service": st.column_config.TextColumn(width=165),
-            "Crit.": st.column_config.TextColumn(width=48, help="Criticality class: A = loss of production "
-                                                 "or safety impact, B = spared / partial impact, C = low impact."),
-            "Status": st.column_config.TextColumn(width=92),
-            "Risk (7 d)": st.column_config.ProgressColumn(
-                min_value=0, max_value=100, format="%.0f%%", width=92,
-                help=f"Hybrid probability of failure within 7 days. Alert at {THRESHOLD:.0%}."),
-            "RUL P50 (P10 – P90)": st.column_config.TextColumn(
-                width=145, help="Remaining useful life: median and 80% interval. Shown once the pump is on Watch or "
-                                "worse; a healthy pump has more than 30 days."),
-            "Likely failure mode": st.column_config.TextColumn(
-                width=140, help="Most likely developing failure mode and its probability (when elevated)."),
-            "Top drivers": st.column_config.TextColumn(
-                width=290, help="The two signals furthest from the pump's healthy baseline (robust z-score, "
-                                "|z| >= 2). The asset page lists them all."),
-            "Split": st.column_config.TextColumn(
-                width=78, help=f"Held-out: one of the {METRICS.get('data', {}).get('n_test_assets', 16)} pumps never "
-                               "used for training. Training: scored out-of-fold by models that never saw this pump."),
-        },
-    )
+    with C.ui.reveal(3, "table"):
+        event_sel = st.dataframe(
+            table, hide_index=True, key="fleet_table", on_select="rerun", selection_mode="single-row",
+            row_height=44, height=min(46 + 44 * len(table), 574),
+            column_config={
+                "Asset": st.column_config.TextColumn(pinned=True, width=80),
+                "Status": C.status_column(width=96),
+                "Risk (7 d)": st.column_config.ProgressColumn(
+                    min_value=0, max_value=100, format="%.0f%%", width=120,
+                    help=f"Hybrid probability of failure within 7 days. Alert at {THRESHOLD:.0%}."),
+                "RUL P50 (P10 – P90)": st.column_config.TextColumn(
+                    width=165, help="Remaining useful life: median and 80% interval. Shown once the pump is on Watch or "
+                                    "worse; a healthy pump has more than 30 days."),
+                "Likely failure mode": st.column_config.TextColumn(
+                    width=165, help="Most likely developing failure mode and its probability (when elevated)."),
+                "Service": st.column_config.TextColumn(width=190),
+                "Crit.": st.column_config.TextColumn(width=56, help="Criticality class: A = loss of production "
+                                                     "or safety impact, B = spared / partial impact, C = low impact."),
+                "Split": st.column_config.TextColumn(
+                    width=84, help=f"Held-out: one of the {METRICS.get('data', {}).get('n_test_assets', 16)} pumps never "
+                                   "used for training. Training: scored out-of-fold by models that never saw this pump."),
+                "Top drivers": st.column_config.TextColumn(
+                    width=320, help="The two signals furthest from the pump's healthy baseline (robust z-score, "
+                                    "|z| >= 2). The asset page lists them all."),
+            },
+        )
     rows = event_sel.selection.rows if event_sel is not None else []
-    if rows:
+    if rows and rows[0] < len(table):
         st.session_state["asset_id"] = str(table.iloc[rows[0]]["Asset"])
         st.switch_page(ASSET_PAGE)
 
-    labels = {r["Asset"]: f"{r['Asset']} · {r['Status']} · {r['Service']}" for _, r in table.iterrows()}
-    c_pick, c_go = st.columns([3, 1], vertical_alignment="bottom")
-    pick = c_pick.selectbox("Open a pump", list(labels), key="home_pick", format_func=labels.get)
-    if c_go.button("Open asset detail →", type="primary", width="stretch"):
-        st.session_state["asset_id"] = pick
-        st.switch_page(ASSET_PAGE)
-
-# ---------------- heatmap + unit breakdown + recent alerts ----------------
-left, right = st.columns([3, 2], gap="large")
-
-with left:
-    st.subheader(f"Risk over the last {HEATMAP_DAYS} days")
-    st.caption("Daily maximum of each pump's 7-day failure risk, in the same order as the table. Yellow cells "
-               "crossed the Watch level, orange and red crossed the Alert threshold. Blank cells: stopped all day.")
+# --------------------------------------------------------------------------------------------
+# page: how we got here
+# --------------------------------------------------------------------------------------------
+C.ui.section("How we got here",
+             f"Daily maximum of each pump's 7-day failure risk over the last {HEATMAP_DAYS} days, in table order. Grey "
+             "cells are below the Watch level, yellow ones crossed it, orange and red ones crossed the Alert threshold. "
+             "Blank: stopped all day.")
+left, right = st.columns([3, 2], gap="medium")
+with left, C.ui.reveal(4, "heatmap"):
     w = window.assign(day=window["timestamp"].dt.floor("D"))
     daily = w.groupby(["asset_id", "day"])["risk"].max().unstack("day")
     order = snap["asset_id"].tolist()
@@ -359,78 +392,89 @@ with left:
     z = daily.to_numpy(dtype=float)
     hover = np.where(np.isfinite(z), np.char.mod("%.0f%%", np.nan_to_num(100 * z)), "stopped")
     fig = go.Figure(go.Heatmap(
-        z=z, x=days, y=order, text=hover, zmin=0, zmax=1, xgap=1, ygap=1,
+        z=z, x=days, y=order, text=hover, zmin=0, zmax=1, xgap=2, ygap=2,
         colorscale=risk_colorscale(THRESHOLD),
         hovertemplate="<b>%{y}</b><br>%{x|%a %d %b %Y}<br>Max 7-day risk: %{text}<extra></extra>",
-        colorbar=dict(title=dict(text="Risk", side="top"), thickness=12, len=0.6,
+        colorbar=dict(thickness=8, len=0.7, outlinewidth=0,
+                      orientation="h", x=0, xanchor="left", y=1.01, yanchor="bottom",
                       tickvals=[0, THRESHOLD / 2, THRESHOLD, 0.5, 1],
                       ticktext=["0%", f"Watch {THRESHOLD / 2:.0%}", f"Alert {THRESHOLD:.0%}", "50%", "100%"]),
     ))
-    fig.update_yaxes(autorange="reversed", tickfont=dict(size=10), dtick=1)
+    C.style_fig(fig, height=150 + 17 * len(order))
+    fig.update_yaxes(autorange="reversed", tickfont=dict(size=11), dtick=1, showgrid=False)
     fig.update_xaxes(tickformat="%d %b", showgrid=False)
-    C.style_fig(fig, height=140 + 15 * len(order), legend_top=False)
-    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    C.chart(fig, "home_heatmap")
 
-with right:
-    st.subheader("Status by process unit")
-    if "unit" in snap and snap["unit"].notna().any():
-        units = sorted(snap["unit"].dropna().unique())
-        fig = go.Figure()
-        for status in C.STATUS_ORDER:
-            sub = snap[snap["status"] == status]
-            pumps = sub.groupby("unit")["asset_id"].apply(lambda s: ", ".join(s)).reindex(units).fillna("")
-            n = sub.groupby("unit").size().reindex(units).fillna(0)
-            if n.sum() == 0:
-                continue
-            fig.add_bar(y=units, x=n, name=status, orientation="h", marker_color=C.STATUS_COLORS[status],
-                        customdata=pumps, hovertemplate=f"<b>%{{y}}</b><br>{status}: %{{x}}<br>%{{customdata}}"
-                                                        "<extra></extra>")
-        # Plotly lists stacked-bar legends in reverse; keep them in status order (worst first).
-        fig.update_layout(barmode="stack", bargap=0.35, legend_traceorder="normal")
-        fig.update_yaxes(autorange="reversed")
-        fig.update_xaxes(title="Pumps", dtick=1)
-        C.style_fig(fig, height=330)
-        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-
-    st.subheader("Recent alerts")
+with right, C.ui.reveal(5, "alerts"):
     alerts = C.load_alerts()
     if not alerts.empty:
-        alerts = alerts[(alerts["method"] == "hybrid") & (alerts["start_hour"] <= as_of)
-                        & (alerts["start_hour"] > as_of - ALERT_LOOKBACK_H)].copy()
-    if alerts.empty:
-        st.success(f"No Sentinel alerts were raised in the {ALERT_LOOKBACK_H // 24} days before this hour.")
-    else:
-        all_alerts = C.load_alerts()
-        hybrid = all_alerts[all_alerts["method"] == "hybrid"]
+        hybrid = alerts[alerts["method"] == "hybrid"]
         renotify = set(zip(hybrid["asset_id"], hybrid["end_hour"] + 1))
+        alerts = hybrid[(hybrid["start_hour"] <= as_of) & (hybrid["start_hour"] > as_of - ALERT_LOOKBACK_H)]
+    if alerts.empty:
+        C.ui.panel("Recent alerts", f"<p class='soft'>Sentinel raised no alerts in the {ALERT_LOOKBACK_H // 24} days "
+                                    "before this hour.</p>")
+    else:
         status_now = snap.set_index("asset_id")["status"]
         alerts = alerts.sort_values("start_hour", ascending=False)
         recent = pd.DataFrame({
             "Raised": [C.hour_to_timestamp(h) for h in alerts["start_hour"]],
             "Pump": alerts["asset_id"].to_numpy(),
-            "Type": ["Re-notification" if (a, h) in renotify else "New alert"
+            "Type": ["Re-notified" if (a, h) in renotify else "New"
                      for a, h in zip(alerts["asset_id"], alerts["start_hour"])],
             "State": np.where(alerts["end_hour"].to_numpy() >= as_of, "Active", "Cleared"),
-            "Status now": [f"{STATUS_ICON.get(s, '')} {s}" for s in status_now.reindex(alerts["asset_id"]).fillna("-")],
+            "Pump now": [[s] for s in status_now.reindex(alerts["asset_id"]).fillna("Offline")],
         })
-        st.caption("Sentinel alert raises in the last 30 days, newest first. A still-active alert is re-notified "
-                   "every 7 days as a new work request.")
-        st.dataframe(recent, hide_index=True, height=min(38 + 35 * len(recent), 320),
-                     column_config={"Raised": st.column_config.DatetimeColumn(format="ddd DD MMM, HH:mm")})
+        C.ui.panel("Recent alerts", "<p class='soft'>Alerts raised in the last 30 days, newest first. One that stays "
+                                    "active is re-notified every 7 days as a new work request.</p>")
+        st.dataframe(recent, hide_index=True, row_height=40, height=min(42 + 40 * len(recent), 602),
+                     column_config={"Raised": st.column_config.DatetimeColumn(format="ddd DD MMM, HH:mm"),
+                                    "Pump now": C.status_column(width=90)})
 
-# ---------------- explanation ----------------
-with st.expander("How to read this"):
+# --------------------------------------------------------------------------------------------
+# page: why trust it
+# --------------------------------------------------------------------------------------------
+event = METRICS.get("test", {}).get("event", {}).get("hybrid", {})
+if event:
+    n_test = METRICS.get("data", {}).get("n_test_assets", 16)
+    missed = int(event.get("failures", 0) - event.get("caught", 0))
+    missed_sudden = int(event.get("failures", 0) - event.get("predictable_failures", 0))
+    savings_pct = float(econ.get("hybrid", {}).get("savings_pct", np.nan))
+    C.ui.section("Track record on pumps the models never saw")
+    C.ui.kpi_band([
+        C.ui.kpi("Failures caught", f"{event.get('caught', 0)} / {event.get('failures', 0)}",
+                 f"{event.get('false_alarms', 0)} false alarms",
+                 help=f"On {n_test} held-out pumps, {event.get('caught', 0)} of {event.get('failures', 0)} failures got a "
+                      f"usable warning. {missed} were missed, {min(missed, missed_sudden)} of them sudden failures with "
+                      "no precursor."),
+        C.ui.kpi("Median warning", C.fmt_hours(event.get("median_lead_h") or np.nan), "from first alert to breakdown",
+                 help=f"Median time from the first alert to the breakdown on the {n_test} held-out pumps: the window to "
+                      "plan the repair."),
+        C.ui.kpi("Maintenance cost saved", f"{savings_pct:.0f}%" if np.isfinite(savings_pct) else "-",
+                 "versus run-to-failure", help="From the cost model; see Maintenance Economics to use your own figures."),
+    ], key="home-record")
+    try:
+        st.page_link("pages/2_Model_Performance.py", label="See how this was measured", icon=":material/arrow_forward:",
+                     icon_position="right")
+    except StreamlitPageNotFoundError:  # page opened on its own (e.g. under AppTest)
+        pass
+
+with st.expander("How to read this page"):
     st.markdown(
         f"""
+**What Sentinel does.** It watches {len(snap)} centrifugal process pumps around the clock and forecasts which ones are
+likely to fail in the next 7 days, how much life they have left and *why*. It combines gradient-boosted models of failure
+risk, remaining life and failure mode with multivariate statistical process control (MSPC).
+
 **Status** (re-evaluated every hour for every running pump)
 
 | Status | Rule | What to do |
 |---|---|---|
-| {STATUS_ICON['Critical']} **Critical** | Alert **and** median remaining life ≤ 72 h | Intervene within 24-48 h; prepare the standby pump |
-| {STATUS_ICON['Alert']} **Alert** | Hybrid 7-day failure risk ≥ {THRESHOLD:.0%}, the cost-optimal threshold | Schedule the repair in the next planning window; order parts |
-| {STATUS_ICON['Watch']} **Watch** | Risk ≥ {THRESHOLD / 2:.0%} (half the threshold) **or** MSPC ≥ 1.5x its 99% control limit | Take a route vibration reading; review the trend daily |
-| {STATUS_ICON['Normal']} **Normal** | None of the above | Normal monitoring |
-| {STATUS_ICON['Offline']} **Offline** | Pump stopped (repair, PM or process outage) | Not scored |
+| **Critical** | Alert **and** median remaining life ≤ 72 h | Intervene within 24-48 h; prepare the standby pump |
+| **Alert** | Hybrid 7-day failure risk ≥ {THRESHOLD:.0%}, the cost-optimal threshold | Schedule the repair in the next planning window; order parts |
+| **Watch** | Risk ≥ {THRESHOLD / 2:.0%} (half the threshold) **or** MSPC ≥ 1.5x its 99% control limit | Take a route vibration reading; review the trend daily |
+| **Normal** | None of the above | Normal monitoring |
+| **Offline** | Pump stopped (repair, PM or process outage) | Not scored |
 
 **Where the alert threshold comes from.** It was chosen on the training fleet to minimise total maintenance
 cost (missed failures vs planned repairs vs wasted inspections), within a budget of at most one nuisance alert
@@ -455,5 +499,3 @@ failure modes, sudden failures, process outages, sensor faults and a maintenance
 cannot be published. The pipeline is the same one you would run on historian exports.
 """
     )
-
-st.caption(f"{C.APP_NAME} · simulated plant data · models trained {RUN_ID[:16].replace('T', ' ')} UTC")

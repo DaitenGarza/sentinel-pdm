@@ -1,9 +1,22 @@
+# Base theme. These values mirror app/ui/tokens.py (Streamlit reads its theme before any Python
+# runs, so they cannot be imported); change both together. tests/test_dashboard.py checks that.
 [theme]
 base = "dark"
-primaryColor = "#f59e0b"
-backgroundColor = "#0f1117"
-secondaryBackgroundColor = "#1a1d27"
-textColor = "#e5e7eb"
+primaryColor = "#1ba6c0"
+backgroundColor = "#0e1012"
+secondaryBackgroundColor = "#1c2024"
+textColor = "#eef1f3"
+linkColor = "#7fd0df"
+borderColor = "#2a2f34"
+showWidgetBorder = false
+baseRadius = "10px"
+buttonRadius = "10px"
+dataframeBorderColor = "#1c2024"
+dataframeHeaderBackgroundColor = "#15181b"
+
+[theme.sidebar]
+backgroundColor = "#0b0d0e"
+secondaryBackgroundColor = "#1c2024"
 
 [client]
 # The dashboard is an operator tool, not an app under development: hide Deploy / Rerun /

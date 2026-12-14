@@ -1,4 +1,6 @@
-"""Shared helpers for every dashboard page: page setup, cached data loaders, formatting, styling.
+"""Shared helpers for every dashboard page: page setup, cached data loaders, formatting, charts.
+
+Colours, spacing and motion live in ``ui/tokens.py``; HTML blocks in ``ui/components.py`` (``C.ui``).
 
 Pages import this module as ``import common as C`` (Streamlit puts the ``app`` folder on the
 import path because Home.py lives there).
@@ -16,6 +18,9 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from ui import components as ui
+from ui import tokens as T
+
 # Make the package importable even when it has not been pip-installed (e.g. running from a fresh
 # clone with only the requirements installed).
 _SRC = Path(__file__).resolve().parents[1] / "src"
@@ -24,29 +29,20 @@ if _SRC.exists() and str(_SRC) not in sys.path:
 
 from sentinel_pdm.config import ARTIFACTS_DIR, DATA_DIR, FAILURE_MODES, ISO_ZONE_LIMITS  # noqa: E402
 from sentinel_pdm.explain import (  # noqa: E402
-    MODE_LABELS, SIGNAL_INFO, STATUS_COLORS, STATUS_ORDER, asset_status, fmt_sigma, recommendation, top_drivers,
+    MODE_LABELS, SIGNAL_INFO, STATUS_ORDER, asset_status, fmt_sigma, recommendation, top_drivers,
 )
 
 APP_NAME = "Sentinel PdM"
 TAGLINE = "Fleet predictive maintenance for centrifugal pumps"
 
-# Consistent colours across pages (dark industrial theme, see .streamlit/config.toml).
-ACCENT = "#f59e0b"
-METHOD_COLORS = {
-    "hybrid": "#f59e0b",
-    "ml": "#60a5fa",
-    "mspc": "#34d399",
-    "iforest": "#c084fc",
-    "rule": "#9ca3af",
-    "reactive": "#ef4444",
-}
-MODE_COLORS = {"bearing": "#f97316", "misalignment": "#3b82f6", "cavitation": "#14b8a6", "winding": "#a855f7",
-               "sudden": "#ef4444", "none": "#6b7280"}
+ACCENT = T.ACCENT
+METHOD_COLORS = T.METHOD_COLORS
+MODE_COLORS = T.MODE_COLORS
+STATUS_COLORS = T.STATUS_COLORS
 # Short failure-mode names for tight spots (table cells, metric values, chart legends);
 # MODE_LABELS holds the full engineering names.
 MODE_SHORT = {"bearing": "Bearing wear", "misalignment": "Misalignment", "cavitation": "Cavitation",
               "winding": "Winding", "sudden": "Sudden", "none": "None"}
-PLOTLY_TEMPLATE = "plotly_dark"
 Z_CLIP = 10.0        # driver bar charts cut at +/-10 sigma (see zscore_figure)
 
 PREDICTIONS = ARTIFACTS_DIR / "predictions.parquet"
@@ -56,31 +52,20 @@ METRICS = ARTIFACTS_DIR / "metrics.json"
 # --------------------------------------------------------------------------------------------
 # page chrome
 # --------------------------------------------------------------------------------------------
-def page_setup(title: str, icon: str = "⚙️") -> None:
-    """Call first on every page."""
+def page_setup(title: str, icon: str = ":material/settings:") -> None:
+    """Call first on every page: page config, theme, motion runtime and sidebar."""
     st.set_page_config(page_title=f"{title} · {APP_NAME}", page_icon=icon, layout="wide",
-                       initial_sidebar_state="expanded")
-    st.markdown(
-        """
-        <style>
-          .block-container {padding-top: 1.6rem; padding-bottom: 2rem;}
-          div[data-testid="stMetric"] {background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08);
-                                       border-radius: 10px; padding: 12px 16px;}
-          .sp-badge {display:inline-block; padding:2px 10px; border-radius:999px; font-weight:600; font-size:0.85rem;
-                     color:#111; }
-          .sp-card {border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:14px 18px;
-                    background:rgba(255,255,255,0.025); margin-bottom:10px;}
-          .sp-muted {color: rgba(250,250,250,0.6); font-size: 0.9rem;}
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+                       initial_sidebar_state="auto")
+    clicked = ui.begin_page(title)
+    if clicked and clicked in set(load_assets().get("asset_id", [])):   # a pump in the fleet wall or a priority card
+        st.session_state["asset_id"] = clicked
+        st.switch_page("pages/1_Asset_Detail.py")
+    m = load_metrics()
+    trained = (f"Models trained {m.get('generated_at', '?')[:16].replace('T', ' ')} UTC, v{m.get('version', '?')}"
+               if m else "No trained models yet")
     with st.sidebar:
-        st.markdown(f"### 🛡️ {APP_NAME}")
-        st.caption(TAGLINE)
-        m = load_metrics()
-        if m:
-            st.caption(f"Models trained {m.get('generated_at', '?')[:16].replace('T', ' ')} UTC · v{m.get('version', '?')}")
+        st.html(f'<div class="sp-brand">{ui.LOGO}<b>{APP_NAME}</b></div>'
+                f'<p class="sp-brand-note">{TAGLINE}</p><p class="sp-brand-note">{ui.esc(trained)}</p>')
 
 
 def artifacts_ready() -> bool:
@@ -105,7 +90,7 @@ def _mtime(path: Path) -> float:
 # --------------------------------------------------------------------------------------------
 # cached loaders (the mtime argument invalidates the cache after retraining)
 # --------------------------------------------------------------------------------------------
-@st.cache_data(show_spinner="Loading predictions...")
+@st.cache_data(show_spinner=False)
 def _load_parquet(path: str, mtime: float, columns: tuple[str, ...] | None) -> pd.DataFrame:
     return pd.read_parquet(path, columns=list(columns) if columns else None)
 
@@ -127,7 +112,7 @@ def load_readings(columns: list[str] | None = None) -> pd.DataFrame:
     return _load_parquet(str(p), _mtime(p), tuple(columns) if columns else None)
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def _load_csv(path: str, mtime: float) -> pd.DataFrame:
     return pd.read_csv(path)
 
@@ -170,7 +155,7 @@ def load_feature_importance() -> pd.DataFrame:
     return _csv(ARTIFACTS_DIR / "feature_importance.csv")
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def _load_json(path: str, mtime: float) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -179,7 +164,7 @@ def load_metrics() -> dict:
     return _load_json(str(METRICS), _mtime(METRICS)) if METRICS.exists() else {}
 
 
-@st.cache_resource(show_spinner="Loading models...")
+@st.cache_resource(show_spinner=False)
 def _load_bundle(mtime: float):
     from sentinel_pdm.scoring import load_bundle
 
@@ -224,8 +209,13 @@ def drivers_text(row: pd.Series | dict, n: int = 3) -> str:
 # formatting
 # --------------------------------------------------------------------------------------------
 def status_badge(status: str) -> str:
-    color = STATUS_COLORS.get(status, "#888")
-    return f'<span class="sp-badge" style="background:{color}">{status}</span>'
+    return ui.badge(status)
+
+
+def status_column(**kwargs):
+    """Column config that shows a status (given as a one-item list) as a chip in its severity colour."""
+    return st.column_config.MultiselectColumn(options=list(STATUS_ORDER), color=[T.STATUS_CHIP[k] for k in STATUS_ORDER],
+                                              **kwargs)
 
 
 def fmt_hours(h: float | None) -> str:
@@ -253,24 +243,39 @@ def fmt_pct(x: float | None, digits: int = 0) -> str:
 
 
 def style_fig(fig, height: int | None = None, legend_top: bool = True):
-    """Apply the shared Plotly look (dark template, tight margins).
+    """Apply the shared Plotly look: quiet grid, token colours, room for title and legend.
 
     Plotly puts both the title and a top legend into the same top margin, where they overprint
     each other. A titled figure therefore gets its title pinned to the top-left corner and, when
     the legend sits on top, a taller margin so the legend fits between title and plot.
     """
     titled = bool(fig.layout.title.text)
-    top = 78 if titled and legend_top else 40
-    fig.update_layout(template=PLOTLY_TEMPLATE, margin=dict(l=10, r=10, t=top, b=10),
-                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    top = (92 if legend_top else 62) if titled else (56 if legend_top else 28)
+    fig.update_layout(
+        template="plotly_dark", margin=dict(l=24, r=24, t=top, b=24), paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)", font=dict(family="Source Sans, Source Sans Pro, sans-serif", size=13, color=T.INK_2),
+        hoverlabel=dict(bgcolor=T.SURFACE_3, bordercolor=T.SURFACE_3, font=dict(color=T.INK, size=13)),
+        legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(size=13, color=T.INK_2)),
+        bargap=fig.layout.bargap if fig.layout.bargap is not None else 0.32,
+    )
+    # Values glide to their new position when a filter changes (not with reduced motion).
+    fig.update_layout(transition=dict(duration=0 if ui.reduced_motion() else T.CHART_TRANSITION_MS, easing="cubic-in-out"))
+    fig.update_xaxes(gridcolor=T.RULE, zerolinecolor=T.RULE, linecolor=T.RULE, automargin=True, title_font=dict(size=13))
+    fig.update_yaxes(gridcolor=T.RULE, zerolinecolor=T.RULE, linecolor=T.RULE, automargin=True, title_font=dict(size=13))
+    fig.update_traces(marker_cornerradius=4, selector=dict(type="bar"))
     if titled:
-        fig.update_layout(title=dict(x=0, xref="container", xanchor="left", y=1, yref="container",
-                                     yanchor="top", pad=dict(l=12, t=8)))
+        fig.update_layout(title=dict(x=0, xref="container", xanchor="left", y=1, yref="container", yanchor="top",
+                                     pad=dict(l=24, t=22), font=dict(size=16, color=T.INK, weight=600)))
     if height:
         fig.update_layout(height=height)
     if legend_top:
         fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0))
     return fig
+
+
+def chart(fig: go.Figure, key: str, target=st) -> None:
+    """Draw a styled figure. The key keeps the chart mounted across reruns, so data changes animate."""
+    target.plotly_chart(fig, width="stretch", theme=None, key=key, config={"displayModeBar": False})
 
 
 def zscore_figure(z: pd.Series, title: str, clip: float = Z_CLIP, height: int | None = None) -> go.Figure:
@@ -282,7 +287,7 @@ def zscore_figure(z: pd.Series, title: str, clip: float = Z_CLIP, height: int | 
     """
     z = z.reindex(z.abs().sort_values(ascending=True).index)
     vals = z.to_numpy(dtype=float)
-    colors = np.where(vals >= 2, "#ef4444", np.where(vals <= -2, "#60a5fa", "#6b7280"))
+    colors = np.where(vals >= 2, T.ABOVE, np.where(vals <= -2, T.BELOW, T.NEUTRAL_MARK))
     labels = [SIGNAL_INFO[s][0] + (f" ({SIGNAL_INFO[s][1]})" if SIGNAL_INFO[s][1] else "") for s in z.index]
     # Long bars carry their value inside, short ones outside, so a label never spills over the
     # signal names (the chart is also used in a narrow column). constraintext="none" stops Plotly
@@ -291,24 +296,26 @@ def zscore_figure(z: pd.Series, title: str, clip: float = Z_CLIP, height: int | 
         x=np.clip(vals, -clip, clip), y=labels, orientation="h", marker_color=colors,
         text=[fmt_sigma(v) for v in vals],
         textposition=["inside" if abs(v) >= 0.6 * clip else "outside" for v in vals], insidetextanchor="end",
-        constraintext="none", insidetextfont=dict(color="#ffffff"), cliponaxis=False, customdata=vals,
+        constraintext="none", insidetextfont=dict(color=T.WHITE), cliponaxis=False, customdata=vals,
         hovertemplate="%{y}: %{customdata:+.1f}σ<extra></extra>",
     ))
     for v in (-2, 2):
-        fig.add_vline(x=v, line=dict(color="#9ca3af", dash="dot", width=1))
+        fig.add_vline(x=v, line=dict(color=T.REFERENCE, dash="dot", width=1))
     ticks = [-clip, -clip / 2, 0, clip / 2, clip]
     ticktext = [f"≤ {t:g}" if t == -clip else f"≥ {t:g}" if t == clip else f"{t:g}" for t in ticks]
+    fig.update_layout(title=dict(text=title), bargap=0.25, showlegend=False)
+    style_fig(fig, height=height or 170 + 22 * len(z), legend_top=False)
     fig.update_xaxes(range=[-1.3 * clip, 1.3 * clip], tickvals=ticks, ticktext=ticktext, zeroline=True,
-                     zerolinecolor="#4b5563", title_text="σ from healthy baseline")
-    fig.update_layout(title=dict(text=title, font=dict(size=15)), bargap=0.25, showlegend=False)
-    return style_fig(fig, height=height or 150 + 20 * len(z), legend_top=False)
+                     zerolinecolor=T.NEUTRAL_MARK, title_text="σ from healthy baseline")
+    return fig
 
 
 __all__ = [
     "ACCENT", "APP_NAME", "FAILURE_MODES", "ISO_ZONE_LIMITS", "METHOD_COLORS", "MODE_COLORS", "MODE_LABELS",
-    "MODE_SHORT", "SIGNAL_INFO", "STATUS_COLORS", "STATUS_ORDER", "Z_CLIP", "artifacts_ready", "asset_status",
+    "MODE_SHORT", "SIGNAL_INFO", "STATUS_COLORS", "STATUS_ORDER", "T", "Z_CLIP", "artifacts_ready", "asset_status", "chart",
     "drivers_text", "fleet_snapshot", "fmt_hours", "fmt_sigma", "fmt_money", "fmt_pct", "hour_to_timestamp", "load_alerts",
     "load_assets", "load_clean", "load_events", "load_failure_outcomes", "load_feature_importance", "load_metrics",
     "load_model_bundle", "load_predictions", "load_quality", "load_readings", "load_threshold_curve",
-    "page_setup", "recommendation", "require_artifacts", "status_badge", "style_fig", "zscore_figure",
+    "page_setup", "recommendation", "require_artifacts", "status_badge", "status_column", "style_fig", "top_drivers", "ui",
+    "zscore_figure",
 ]

@@ -16,10 +16,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # app/ folder
 import common as C
 
-C.page_setup("Score Your Data", "🧪")
+C.page_setup("Score Your Data", ":material/upload_file:")
 C.require_artifacts()
 
-import html  # noqa: E402
 import io  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -57,7 +56,7 @@ class InputError(ValueError):
 # --------------------------------------------------------------------------------------------
 # sample data
 # --------------------------------------------------------------------------------------------
-@st.cache_data(show_spinner="Preparing the sample...")
+@st.cache_data(show_spinner=False)
 def sample_readings(version: str) -> tuple[pd.DataFrame, dict]:
     """60 days of one held-out pump, ending two days before a failure Sentinel caught.
 
@@ -166,7 +165,7 @@ def prepare_readings(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
         missing.insert(1, "hour or timestamp")
     if missing:
         raise InputError([f"Missing required column(s): {', '.join(f'`{c}`' for c in missing)}. "
-                          "See the expected schema above."])
+                          "See the expected file format below."])
     if len(df) == 0:
         raise InputError(["The file has a header but no data rows."])
 
@@ -341,7 +340,7 @@ def pump_summary(preds: pd.DataFrame, raises: pd.DataFrame) -> pd.DataFrame:
         a = raises[raises["asset_id"] == asset_id]
         rows.append({
             "Pump": asset_id,
-            "Status": str(last["status"]),
+            "Status": [str(last["status"])],
             "Risk (7 days)": 100 * risk,
             "RUL P50": C.fmt_hours(float(r["rul_p50"])) if watch else "-",
             "RUL P10-P90": (f"{C.fmt_hours(float(r['rul_p10']))} to {C.fmt_hours(float(r['rul_p90']))}"
@@ -359,12 +358,45 @@ def pump_summary(preds: pd.DataFrame, raises: pd.DataFrame) -> pd.DataFrame:
 # --------------------------------------------------------------------------------------------
 # page
 # --------------------------------------------------------------------------------------------
-st.title("🧪 Score Your Data")
-st.caption(
-    "Run the trained models on your own pumps. Upload an hourly historian export (one row per pump per hour) "
-    "and get the same risk, remaining-life and failure-mode outputs the fleet pages show. Nothing leaves this "
-    "machine: scoring runs locally."
-)
+C.ui.title("Score your own pumps",
+           "Upload an hourly historian export, one row per pump per hour, and get the same risk, remaining life and failure "
+           "mode as the fleet pages. Scoring runs on this machine: nothing is sent anywhere.")
+with C.ui.loading("Preparing the sample", "panels", key="sample"):
+    sample, sample_meta = sample_readings(VERSION)
+ss = st.session_state
+ss.setdefault("sd_source", None)
+
+
+def _use_sample() -> None:
+    ss["sd_source"] = "sample"
+
+
+def _use_upload() -> None:
+    ss["sd_source"] = "upload"
+
+
+has_source = ss["sd_source"] == "sample" or (ss["sd_source"] == "upload" and ss.get("sd_readings") is not None)
+with C.ui.reveal(1, "source"):
+    c1, c2 = st.columns([1, 1.3], gap="large")
+    with c1:
+        if sample.empty:
+            st.info("No sample available in this run.")
+        else:
+            C.ui.panel("Start with the sample",
+                       f"<p>{SAMPLE_DAYS} days of pump <b>{C.ui.esc(sample_meta['asset_id'])}</b>, which the models never saw, "
+                       f"ending two days before a {C.ui.esc(C.MODE_SHORT.get(sample_meta['mode'], sample_meta['mode']).lower())} "
+                       f"failure.</p><p class='soft'>{C.ui.esc(sample_meta['event_id'])}, "
+                       f"{C.ui.esc(sample_meta['failure_time'])}. Ground-truth columns removed.</p>")
+            b1, b2 = st.columns([1.2, 1])
+            # Once something is scored, the next step is the result's download, so this one steps back.
+            b1.button("Use sample data", icon=":material/play_arrow:", on_click=_use_sample, key="sd_use_sample",
+                      type="secondary" if has_source else "primary", width="stretch")
+            b2.download_button("Sample CSV", sample.to_csv(index=False).encode("utf-8"),
+                               file_name=f"sentinel_sample_{sample_meta['asset_id']}.csv", mime="text/csv",
+                               icon=":material/download:", key="sd_download_sample", width="stretch")
+    with c2:
+        up = st.file_uploader("Sensor readings (CSV)", type=["csv"], key="sd_readings", on_change=_use_upload)
+        up_ev = st.file_uploader("Maintenance log (CSV, optional)", type=["csv"], key="sd_events", on_change=_use_upload)
 
 with st.expander("Expected file format", expanded=False):
     schema = [("asset_id", "required", "text", "Pump tag, e.g. P-101A"),
@@ -385,43 +417,11 @@ with st.expander("Expected file format", expanded=False):
         "exactly as the models were trained."
     )
 
-sample, sample_meta = sample_readings(VERSION)
-ss = st.session_state
-ss.setdefault("sd_source", None)
-
-
-def _use_sample() -> None:
-    ss["sd_source"] = "sample"
-
-
-def _use_upload() -> None:
-    ss["sd_source"] = "upload"
-
-
-c1, c2 = st.columns([1, 1.3])
-with c1:
-    st.markdown("**Try it with sample data**")
-    if sample.empty:
-        st.info("No sample available in this run.")
-    else:
-        st.caption(f"{SAMPLE_DAYS} days of held-out pump **{sample_meta['asset_id']}** (the models never saw it), "
-                   f"ending two days before a {sample_meta['mode']} failure ({sample_meta['event_id']}, "
-                   f"{sample_meta['failure_time']}). Ground-truth columns removed.")
-        b1, b2 = st.columns(2)
-        b1.download_button("Download sample CSV", sample.to_csv(index=False).encode("utf-8"),
-                           file_name=f"sentinel_sample_{sample_meta['asset_id']}.csv", mime="text/csv",
-                           icon=":material/download:", key="sd_download_sample", width="stretch")
-        b2.button("Use sample data", icon=":material/play_arrow:", on_click=_use_sample, key="sd_use_sample",
-                  type="primary", width="stretch")
-with c2:
-    up = st.file_uploader("Sensor readings (CSV)", type=["csv"], key="sd_readings", on_change=_use_upload)
-    up_ev = st.file_uploader("Maintenance log (CSV, optional)", type=["csv"], key="sd_events", on_change=_use_upload)
-
 source = ss["sd_source"]
 if source == "upload" and up is None:   # the uploaded file was removed again
     source = None
 if source is None:
-    st.info("Upload a readings file or click **Use sample data** to see the scoring in action.", icon="⬆️")
+    st.caption("Nothing scored yet. Your results appear here.")
     st.stop()
 
 # ---- load + validate -----------------------------------------------------------------------
@@ -438,13 +438,14 @@ try:
         events, ev_notes = prepare_events(ev_in, readings)
         notes += ev_notes
 except InputError as e:
-    st.error("**The file could not be scored.**\n\n" + "\n".join(f"- {p}" for p in e.problems), icon="🚫")
+    st.error("**The file could not be scored.**\n\n" + "\n".join(f"- {p}" for p in e.problems))
     st.stop()
 
-for n in notes:
-    st.warning(n, icon="⚠️")
+if notes:
+    st.warning("**Adjusted while reading the file**\n\n" + "\n".join(f"- {n}" for n in notes))
 
-with st.spinner(f"Scoring {len(readings):,} pump-hours from {label}: cleaning, features, models..."):
+run_id = "sample" if source == "sample" else up.file_id + (up_ev.file_id if up_ev is not None else "")
+with C.ui.loading(f"Scoring {len(readings):,} pump-hours from {label}", "kpis", "chart", key=f"score-{run_id}"):
     preds = score(readings, events, VERSION)
 
 frame = preds[["asset_id", "hour", "risk"]].sort_values(["asset_id", "hour"], kind="stable")
@@ -452,28 +453,24 @@ raises = alert_episodes(frame, "risk", THR, CFG.alerts)
 summary = pump_summary(preds, raises)
 has_ts = "timestamp" in preds.columns
 
-st.subheader(f"Results: {label}")
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Pumps scored", f"{preds['asset_id'].nunique():,}")
-k2.metric("Pump-hours", f"{len(preds):,}",
-          help=f"{int(preds['risk'].notna().sum()):,} of them with the pump running. Stopped hours are not scored.")
-n_alert = int(summary["Status"].isin(["Alert", "Critical"]).sum())
-k3.metric("Pumps in Alert or Critical now", f"{n_alert}")
-k4.metric("Alerts raised over the period", f"{len(raises)}",
-          help=f"Same alert logic as production: risk >= {THR:.0%} for {CFG.alerts.debounce_h} h raises an alert; "
-               f"re-issued every {CFG.alerts.realert_h // 24} days while active.")
-
-
-def _status_style(col: pd.Series) -> list[str]:
-    return [f"background-color: {C.STATUS_COLORS.get(v, '#888')}; color: #111; font-weight: 600" for v in col]
-
+n_pumps, n_running = int(preds["asset_id"].nunique()), int(preds["risk"].notna().sum())
+C.ui.success(f"Scored {label}", f"{n_running:,} running hours went through the same cleaning, features and models as the fleet.",
+             event_id=f"score-{run_id}")
+n_alert = int(summary["Status"].str[0].isin(["Alert", "Critical"]).sum())
+C.ui.kpi_band([
+    C.ui.kpi("In Alert or Critical now", f"{n_alert}", f"of {n_pumps:,} pump{'s' if n_pumps != 1 else ''} scored",
+             status="Alert" if n_alert else ""),
+    C.ui.kpi("Alerts raised", f"{len(raises)}", "over the whole file",
+             help=f"Same alert logic as production: risk >= {THR:.0%} for {CFG.alerts.debounce_h} h raises an alert; "
+                  f"re-issued every {CFG.alerts.realert_h // 24} days while active."),
+    C.ui.kpi("Pump-hours", f"{len(preds):,}", f"{n_running:,} with the pump running", help="Stopped hours are not scored."),
+], key="sd-kpi")
 
 st.dataframe(
-    summary.style.apply(_status_style, subset=["Status"]),
-    hide_index=True, width="stretch",
+    summary, hide_index=True, width="stretch", row_height=44,
     column_config={
         "Pump": st.column_config.TextColumn(width=80),
-        "Status": st.column_config.TextColumn(width=80),
+        "Status": C.status_column(width=96),
         "Risk (7 days)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%", width=105,
                                                          help="Sentinel hybrid probability of failure within 7 days"),
         "RUL P50": st.column_config.TextColumn(width=85),
@@ -490,11 +487,12 @@ st.caption("Status is at the last hour in the file; risk, remaining life and mod
            "hour. Remaining life and mode are shown once risk reaches Watch (half the alert threshold).")
 
 # ---- per-pump detail ------------------------------------------------------------------------
+C.ui.section("One pump in detail")
 pumps = summary["Pump"].tolist()
-pump = st.selectbox("Pump detail", pumps, index=0, key="sd_pump")
+pump = st.selectbox("Pump", pumps, index=0, key="sd_pump")
 g = preds[preds["asset_id"] == pump]
 x = g["timestamp"] if has_ts else g["hour"]
-d1, d2 = st.columns([1.7, 1])
+d1, d2 = st.columns([1.7, 1], gap="medium")
 fig = go.Figure()
 for r in raises[raises["asset_id"] == pump].itertuples():
     x0 = g.loc[g["hour"] == r.start_hour, "timestamp"].iat[0] if has_ts else r.start_hour
@@ -505,14 +503,14 @@ fig.add_scatter(x=x, y=g["risk_gbm"], mode="lines", name="Gradient boosting only
                 hovertemplate="%{x}<br>GBM risk %{y:.1%}<extra></extra>")
 fig.add_scatter(x=x, y=g["risk"], mode="lines", name="Sentinel risk", line=dict(color=C.ACCENT, width=2.2),
                 hovertemplate="%{x}<br>risk %{y:.1%}<extra></extra>")
-fig.add_hline(y=THR, line=dict(color="#e5e7eb", dash="dash", width=1), annotation_text=f"alert {THR:.0%}",
+fig.add_hline(y=THR, line=dict(color=C.T.TRUTH, dash="dash", width=1), annotation_text=f"alert {THR:.0%}",
               annotation_position="top left")
 fig.add_hline(y=THR / 2, line=dict(color=C.STATUS_COLORS["Watch"], dash="dot", width=1), annotation_text="watch",
               annotation_position="bottom left")
 fig.update_layout(title=f"{pump}: failure risk over time (shaded: alert active)",
                   yaxis=dict(range=[0, 1.02], tickformat=".0%", title="P(failure within 7 days)"),
                   xaxis_title=None if has_ts else "Hour")
-d1.plotly_chart(C.style_fig(fig, height=380), width="stretch")
+C.chart(C.style_fig(fig, height=380), "sd_risk", d1)
 
 run = g[g["risk"].notna()]
 with d2:
@@ -522,25 +520,20 @@ with d2:
         last = run.iloc[-1]
         z = pd.Series({s: float(last.get(f"z_{s}", np.nan)) for s in SIGNALS}).dropna()
         z = z.reindex(z.abs().sort_values(ascending=False).index[:8])
-        st.plotly_chart(C.zscore_figure(z, "What is unusual now", height=380), width="stretch")
+        C.chart(C.zscore_figure(z, "What is unusual now", height=380), "sd_drivers")
 
 if not run.empty and str(g.iloc[-1]["status"]) in ("Alert", "Critical", "Watch"):
     last = run.iloc[-1]
     rec = C.recommendation(last["pred_mode"], str(g.iloc[-1]["status"]), float(last["rul_p10"]))
-    actions = "".join(f"<li>{html.escape(a)}</li>" for a in rec["actions"])
-    st.markdown(
-        f"""<div class="sp-card" style="border-left: 4px solid {C.STATUS_COLORS.get(g.iloc[-1]['status'], '#888')};">
-        <b>Recommendation for {html.escape(pump)}</b> &nbsp;{C.status_badge(str(g.iloc[-1]['status']))}<br>
-        <b>Likely failure mode:</b> {html.escape(rec['mode_label'])} · <b>When:</b> {html.escape(rec['when'])}<br>
-        <span class="sp-muted"><b>Evidence:</b> {html.escape(rec['evidence'])}</span>
-        <ol style="margin:8px 0 0 0;">{actions}</ol></div>""",
-        unsafe_allow_html=True,
-    )
+    actions = "".join(f"<li>{C.ui.esc(a)}</li>" for a in rec["actions"])
+    C.ui.panel(f"What to do about {rec['mode_label'].lower()} on {pump}",
+               f"<p>{C.ui.esc(rec['when'])}</p><ol>{actions}</ol><p class='soft'>Typical evidence: "
+               f"{C.ui.esc(rec['evidence'])}</p>", C.ui.badge(str(g.iloc[-1]["status"])))
 
 st.download_button(
     "Download scored data (CSV)", preds.to_csv(index=False).encode("utf-8"),
     file_name=f"sentinel_scored_{Path(label).stem if source == 'upload' else 'sample'}.csv", mime="text/csv",
-    icon=":material/download:", key="sd_download_scored",
+    icon=":material/download:", key="sd_download_scored", type="primary",
     help="Every input hour with risk, risk_gbm, RUL P10/P50/P90, mode probabilities, anomaly scores, "
          "driver z-scores and status.",
 )

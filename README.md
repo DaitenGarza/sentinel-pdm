@@ -279,6 +279,7 @@ sentinel-pdm/
 ├── app/                         Streamlit dashboard
 │   ├── Home.py                  Fleet Overview (entry point)
 │   ├── common.py                shared loaders, formatting and colours
+│   ├── ui/                      design tokens, stylesheet, motion and HTML components
 │   └── pages/                   the six other pages
 ├── tests/                       pytest suite
 ├── scripts/

@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # app/ folder
 import common as C
 
-C.page_setup("Maintenance Economics", "💰")
+C.page_setup("Maintenance Economics", ":material/payments:")
 C.require_artifacts()
 
 import numpy as np  # noqa: E402
@@ -64,8 +64,6 @@ COST_INPUTS = [  # (CostConfig field, label, step, number format, help)
     ("false_alarm_cost", "False-alarm inspection ($)", 100.0, "%.0f",
      "Vibration analyst plus mechanic sent to a pump that turns out to be healthy."),
 ]
-# Metric second lines that give context rather than a change over time: no arrow, no colour.
-INFO_DELTA = {"delta_color": "off", "delta_arrow": "off"}
 DEFAULTS = {**asdict(CFG.costs), "pumps": 100, "system_cost": 50_000.0, "failure_rate": round(SIM_RATE, 2)}
 
 
@@ -143,26 +141,29 @@ def money_axis(fig: go.Figure, axis: str = "x") -> None:
 # --------------------------------------------------------------------------------------------
 # inputs
 # --------------------------------------------------------------------------------------------
-with st.sidebar:
-    st.subheader("Your site")
-    pumps = st.number_input("Pumps at your site", min_value=1, max_value=20_000, step=10, key="me_pumps",
-                            help="Centrifugal pumps that would be monitored.")
-    failure_rate = st.number_input(
+headline = st.empty()      # written once the inputs below are known
+with C.ui.reveal(1, "inputs"):
+    c_pumps, c_rate, c_sys, c_costs = st.columns(4, gap="medium", vertical_alignment="bottom")
+    pumps = c_pumps.number_input("Pumps at your site", min_value=1, max_value=20_000, step=10, key="me_pumps",
+                                 help="Centrifugal pumps that would be monitored.")
+    failure_rate = c_rate.number_input(
         "Failures per pump-year", min_value=0.0, max_value=10.0, step=0.05, format="%.2f", key="me_failure_rate",
         help=f"Default: the simulated test fleet ({N_FAIL} failures in {YEARS:.0f} pump-years). Refinery "
              "centrifugal pumps commonly run 2-6 years between repairs (about 0.15-0.5 failures per pump-year); "
              "the simulator degrades pumps faster so a one-year test has enough failures to measure.",
     )
-    system_cost = st.number_input(
-        "Annual cost of running the system ($)", min_value=0.0, step=5_000.0, format="%.0f", key="me_system_cost",
+    system_cost = c_sys.number_input(
+        "System running cost ($ per year)", min_value=0.0, step=5_000.0, format="%.0f", key="me_system_cost",
         help="Software, historian integration and analyst time per year. Used only for the net-benefit and "
              "break-even figures; set 0 to see gross savings.")
-    st.subheader("Cost assumptions")
     values = {}
-    for field, label, step, fmt, help_text in COST_INPUTS:
-        values[field] = st.number_input(label, min_value=0.0, step=step, format=fmt, key=f"me_{field}",
-                                        help=help_text)
-    st.button("Reset to defaults", on_click=_reset_inputs, key="me_reset", width="stretch")
+    with c_costs.popover("Cost assumptions", icon=":material/tune:", width="stretch", key="me_costs"):
+        st.caption("Illustrative Gulf-Coast process-plant figures (USD). Replace them with your plant's own.")
+        pair = st.columns(2)
+        for i, (field, label, step, fmt, help_text) in enumerate(COST_INPUTS):
+            values[field] = pair[i % 2].number_input(label, min_value=0.0, step=step, format=fmt, key=f"me_{field}",
+                                                     help=help_text)
+        st.button("Reset to defaults", on_click=_reset_inputs, key="me_reset", width="stretch")
 
 costs = CostConfig(**values)
 results = {k: annual_policy(k, costs, pumps, failure_rate) for k in POLICIES}
@@ -175,65 +176,49 @@ net = gross - system_cost
 # --------------------------------------------------------------------------------------------
 # page
 # --------------------------------------------------------------------------------------------
-st.title("💰 Maintenance Economics")
-st.caption(
-    f"What predictive maintenance is worth for **{pumps:,} pumps** failing **{failure_rate:.2f}** times per "
-    "pump-year on average. Detection results are fixed (held-out test fleet); every cost is editable in the sidebar."
-)
+with headline.container():
+    worth = net if system_cost else gross
+    C.ui.title(f"Sentinel would save about {money(worth)} a year" if worth > 0 else "Sentinel would not pay for itself here",
+               f"For <b>{pumps:,} pumps</b> failing <b>{failure_rate:.2f}</b> times per pump-year"
+               + (f", after {C.fmt_money(system_cost)} of running cost" if system_cost else "")
+               + ". Detection results are fixed, measured on pumps the models never saw. Every cost is yours to change.")
 
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Annual savings vs. run-to-failure", money(gross),
-          delta=f"{money(net)} net of running cost" if system_cost else
-          (f"{gross / base['total_cost']:.0%} lower maintenance cost" if base["total_cost"] else None))
 down_avoided = base["downtime_h"] - hy["downtime_h"]
-k2.metric("Downtime avoided", f"{down_avoided:,.0f} h / yr",
-          delta=f"{down_avoided / base['downtime_h']:.0%} less downtime" if base["downtime_h"] else None,
-          **INFO_DELTA)
-k3.metric("Breakdowns avoided", f"{hy['planned_repairs']:,.1f} / yr",
-          delta=f"{hy['breakdowns']:,.1f} / yr still unplanned", **INFO_DELTA,
-          help="Caught failures become planned repairs. The remainder are mostly 'sudden' failures with no "
-               "measurable precursor, which no monitoring system can predict.")
 margin = hy["unplanned_each"] - hy["planned_each"]
 if system_cost and margin > 0:
-    breakeven = system_cost / margin
-    k4.metric("Break-even (breakdowns avoided)", f"{breakeven:,.1f} / yr",
-              delta=(f"running cost repaid in {fmt_period(system_cost / gross)}" if gross > system_cost
-                     else "savings do not cover the running cost"),
-              **INFO_DELTA,
-              help="Each breakdown turned into a planned repair saves "
-                   f"{C.fmt_money(margin)}; the system pays its yearly running cost once it does that this many times.")
+    last_kpi = C.ui.kpi(
+        "Break-even", f"{system_cost / margin:,.1f} / yr",
+        (f"running cost repaid in {fmt_period(system_cost / gross)}" if gross > system_cost
+         else "savings do not cover the running cost"),
+        help=f"Breakdowns that must be avoided per year. Each one turned into a planned repair saves {C.fmt_money(margin)}; "
+             "the system pays its yearly running cost once it does that this many times.")
 else:
-    k4.metric("Cost per pump-year (Sentinel)", money(hy["total_cost"] / pumps),
-              delta=f"vs. {money(base['total_cost'] / pumps)} run-to-failure", **INFO_DELTA)
+    last_kpi = C.ui.kpi("Cost per pump-year", money(hy["total_cost"] / pumps),
+                        f"vs {money(base['total_cost'] / pumps)} run-to-failure")
+C.ui.kpi_band([
+    C.ui.kpi("Savings vs run-to-failure", money(gross),
+             f"{gross / base['total_cost']:.0%} lower maintenance cost" if base["total_cost"] else "",
+             help="Gross: before the cost of running the system."),
+    C.ui.kpi("Downtime avoided", f"{down_avoided:,.0f} h / yr",
+             f"{down_avoided / base['downtime_h']:.0%} less downtime" if base["downtime_h"] else ""),
+    C.ui.kpi("Breakdowns avoided", f"{hy['planned_repairs']:,.1f} / yr", f"{hy['breakdowns']:,.1f} / yr still unplanned",
+             help="Caught failures become planned repairs. The remainder are mostly 'sudden' failures with no "
+                  "measurable precursor, which no monitoring system can predict."),
+    last_kpi,
+], key="me-kpi")
 
 if SIM_RATE and abs(failure_rate - SIM_RATE) < 0.01 and SIM_RATE > 0.6:
     st.info(
         f"The simulated fleet fails about **{SIM_RATE:.1f} times per pump-year**, several times more often than a "
         "typical refinery pump (roughly 0.15-0.5), so that a one-year test holds enough failures to measure. The "
-        "absolute dollars above are therefore high: enter your own failure rate in the sidebar. The *percentage* "
-        "saving barely depends on it.", icon="ℹ️")
-
-with st.container(border=True):
-    st.markdown("**Assumptions**")
-    st.markdown(
-        f"- Cost figures are **illustrative Gulf-Coast process-plant numbers** (USD); replace them with your "
-        f"plant's own. A breakdown costs **{md_money(hy['unplanned_each'])}** "
-        f"({md_money(costs.unplanned_repair_cost)} repair + {costs.unplanned_downtime_h:g} h × "
-        f"{md_money(costs.lost_production_per_h)}/h); the same defect caught early costs "
-        f"**{md_money(hy['planned_each'])}**.\n"
-        f"- Detection and false-alarm rates come from the **simulated held-out test fleet**: {N_FAIL} failures "
-        f"({N_FAIL - N_PREDICTABLE} sudden, with no precursor) in {YEARS:.0f} pump-years, scored by models that "
-        "never saw those pumps.\n"
-        "- Scaling is linear: breakdowns and repairs with your failure rate, inspections with pump-years. Spare-pump "
-        "coverage, inventory savings and safety/environmental consequences are not modelled, so the case is "
-        "conservative where a failure would also release product."
-    )
+        "absolute dollars above are therefore high: enter your own failure rate. The *percentage* "
+        "saving barely depends on it.")
 
 # ---- cost and downtime by policy ---------------------------------------------------------------
-st.subheader("What each maintenance policy costs per year")
-c1, c2 = st.columns(2)
+C.ui.section("What each maintenance policy costs per year")
+c1, c2 = st.columns(2, gap="medium")
 names = [NAMES[k] for k in table["policy"]]
-colors = [C.METHOD_COLORS.get(k, "#9ca3af") for k in table["policy"]]
+colors = [C.METHOD_COLORS.get(k, C.T.REFERENCE) for k in table["policy"]]
 fig = go.Figure(go.Bar(
     x=table["total_cost"], y=names, orientation="h", marker_color=colors,
     text=[money(v) for v in table["total_cost"]], textposition="outside", cliponaxis=False,
@@ -246,7 +231,7 @@ fig = go.Figure(go.Bar(
 fig.update_layout(title="Annual maintenance cost", xaxis_title="USD per year", showlegend=False)
 fig.update_xaxes(range=[0, max(table["total_cost"].max(), 1) * 1.18])
 money_axis(fig)
-c1.plotly_chart(C.style_fig(fig, height=360, legend_top=False), width="stretch")
+C.chart(C.style_fig(fig, height=360, legend_top=False), "me_cost", c1)
 
 fig = go.Figure(go.Bar(
     x=table["downtime_h"], y=names, orientation="h", marker_color=colors,
@@ -255,10 +240,10 @@ fig = go.Figure(go.Bar(
 ))
 fig.update_layout(title="Pump downtime", xaxis_title="Hours out of service per year", showlegend=False)
 fig.update_xaxes(range=[0, max(table["downtime_h"].max(), 1) * 1.18])
-c2.plotly_chart(C.style_fig(fig, height=360, legend_top=False), width="stretch")
+C.chart(C.style_fig(fig, height=360, legend_top=False), "me_downtime", c2)
 
 # ---- waterfall ---------------------------------------------------------------------------------
-st.subheader("From run-to-failure to Sentinel")
+C.ui.section("From run-to-failure to Sentinel")
 steps = [
     ("Run-to-failure cost", base["total_cost"], "absolute"),
     ("Breakdowns avoided", -(base["breakdown_cost"] - hy["breakdown_cost"]), "relative"),
@@ -270,8 +255,8 @@ if system_cost:
 steps.append(("Sentinel cost" + (" incl. system" if system_cost else ""), None, "total"))
 fig = go.Figure(go.Waterfall(
     orientation="v", x=[s[0] for s in steps], y=[s[1] if s[1] is not None else 0 for s in steps],
-    measure=[s[2] for s in steps], connector=dict(line=dict(color="#4b5563", width=1, dash="dot")),
-    increasing=dict(marker=dict(color="#ef4444")), decreasing=dict(marker=dict(color="#34d399")),
+    measure=[s[2] for s in steps], connector=dict(line=dict(color=C.T.NEUTRAL_MARK, width=1, dash="dot")),
+    increasing=dict(marker=dict(color=C.STATUS_COLORS["Alert"])), decreasing=dict(marker=dict(color=C.T.POSITIVE)),
     totals=dict(marker=dict(color=C.ACCENT)),
     text=[money(base["total_cost"]), *[("+" if s[1] >= 0 else "") + money(s[1]) for s in steps[1:-1]],
           money(hy["total_cost"] + system_cost)],
@@ -284,15 +269,15 @@ fig.update_layout(title="Annual cost bridge", yaxis_title="USD per year", showle
 running_top = np.cumsum([s[1] for s in steps if s[1] is not None]).max()
 fig.update_yaxes(range=[0, max(running_top, base["total_cost"], hy["total_cost"] + system_cost, 1) * 1.15])
 money_axis(fig, "y")
-st.plotly_chart(C.style_fig(fig, height=400, legend_top=False), width="stretch")
+C.chart(C.style_fig(fig, height=400, legend_top=False), "me_bridge")
 st.caption(
-    "Green bars lower the bill, red bars raise it. Catching a failure does not make the repair free: the bearing "
+    "Green bars lower the bill, orange bars raise it. Catching a failure does not make the repair free: the bearing "
     "still has to be changed, but on a planned day, with parts staged and before it wrecks the shaft and seal."
 )
 
 # ---- sensitivity -------------------------------------------------------------------------------
-st.subheader("How robust is the case?")
-c1, c2 = st.columns(2)
+C.ui.section("How robust is the case?")
+c1, c2 = st.columns(2, gap="medium")
 ml_policies = [k for k in POLICIES if k != "reactive"]
 
 
@@ -303,9 +288,9 @@ def sweep(field: str, grid: np.ndarray) -> go.Figure:
         fig.add_scatter(x=grid, y=ys, mode="lines", name=NAMES[key],
                         line=dict(color=C.METHOD_COLORS.get(key), width=3.2 if key == "hybrid" else 1.8),
                         hovertemplate=f"{NAMES[key]}<br>%{{x:$,.0f}} → saves %{{y:$,.3s}} / yr<extra></extra>")
-    fig.add_vline(x=values[field], line=dict(color="#e5e7eb", dash="dot", width=1),
+    fig.add_vline(x=values[field], line=dict(color=C.T.TRUTH, dash="dot", width=1),
                   annotation_text="current", annotation_position="bottom right")
-    fig.add_hline(y=0, line=dict(color="#6b7280", width=1))
+    fig.add_hline(y=0, line=dict(color=C.T.REFERENCE, width=1))
     money_axis(fig, "y")
     money_axis(fig, "x")
     return fig
@@ -315,12 +300,12 @@ lp = values["lost_production_per_h"]
 fig = sweep("lost_production_per_h", np.linspace(0, max(3 * lp, 5_000), 41))
 fig.update_layout(title="Savings vs. lost-production rate", xaxis_title="Lost production ($ per hour down)",
                   yaxis_title="Annual savings vs. run-to-failure")
-c1.plotly_chart(C.style_fig(fig, height=400), width="stretch")
+C.chart(C.style_fig(fig, height=440).update_layout(margin=dict(t=128)), "me_sweep_production", c1)
 fa_cost = values["false_alarm_cost"]
 fig = sweep("false_alarm_cost", np.linspace(0, max(10 * fa_cost, 20_000), 41))
 fig.update_layout(title="Savings vs. cost of a false alarm", xaxis_title="Cost per false-alarm inspection ($)",
                   yaxis_title="Annual savings vs. run-to-failure")
-c2.plotly_chart(C.style_fig(fig, height=400), width="stretch")
+C.chart(C.style_fig(fig, height=440).update_layout(margin=dict(t=128)), "me_sweep_alarm", c2)
 fa_hy = COUNTS.get("hybrid", (0, 0, 0))[2]
 st.caption(
     "Every predictive policy gains as downtime gets more expensive; what separates them is how many failures they "
@@ -342,21 +327,21 @@ tornado.append({"label": "Failures per pump-year", "lo": savings("hybrid", costs
 tornado[-1]["spread"] = abs(tornado[-1]["hi"] - tornado[-1]["lo"])
 td = pd.DataFrame(tornado).sort_values("spread")
 fig = go.Figure()
-for col, name, color in (("lo", "Input −50 %", "rgba(245,158,11,0.45)"), ("hi", "Input +50 %", C.ACCENT)):
+for col, name, color in (("lo", "Input −50 %", C.T.rgba(C.ACCENT, 0.45)), ("hi", "Input +50 %", C.ACCENT)):
     fig.add_bar(y=td["label"], x=td[col] - base_saving, base=base_saving, orientation="h", name=name,
                 marker_color=color, customdata=td[col],
                 hovertemplate="%{y}<br>" + name + ": saves $%{customdata:,.0f} / yr<extra></extra>")
-fig.add_vline(x=base_saving, line=dict(color="#e5e7eb", width=1),
+fig.add_vline(x=base_saving, line=dict(color=C.T.TRUTH, width=1),
               annotation_text=f"base {money(base_saving)}", annotation_position="top")
 fig.update_layout(title="Sentinel savings when each input moves ±50 %", barmode="overlay",
                   xaxis_title="Annual savings vs. run-to-failure", bargap=0.35)
 money_axis(fig)
-st.plotly_chart(C.style_fig(fig, height=380), width="stretch")
+C.chart(C.style_fig(fig, height=380), "me_tornado")
 st.caption("Longest bars first: the assumptions worth pinning down with your own CMMS data before taking the case "
            "to management. Savings scale one-for-one with the failure rate, so start there.")
 
 # ---- table -------------------------------------------------------------------------------------
-st.subheader("Policy comparison")
+C.ui.section("Policy comparison")
 out = pd.DataFrame({
     "Policy": names,
     "Breakdowns / yr": table["breakdowns"],
@@ -370,7 +355,7 @@ out = pd.DataFrame({
     "Cost per pump-year": table["total_cost"] / pumps,
 })
 st.dataframe(
-    out, hide_index=True, width="stretch",
+    out, hide_index=True, width="stretch", row_height=44,
     column_config={
         "Breakdowns / yr": st.column_config.NumberColumn(format="%.1f"),
         "Planned repairs / yr": st.column_config.NumberColumn(format="%.1f"),
@@ -383,4 +368,19 @@ st.dataframe(
     },
 )
 st.download_button("Download this comparison (CSV)", out.to_csv(index=False).encode("utf-8"),
-                   file_name="sentinel_policy_economics.csv", mime="text/csv", key="me_download")
+                   file_name="sentinel_policy_economics.csv", mime="text/csv", key="me_download", type="primary", icon=":material/download:")
+
+with st.expander("What these figures assume"):
+    st.markdown(
+        f"- Cost figures are **illustrative Gulf-Coast process-plant numbers** (USD); replace them with your "
+        f"plant's own. A breakdown costs **{md_money(hy['unplanned_each'])}** "
+        f"({md_money(costs.unplanned_repair_cost)} repair + {costs.unplanned_downtime_h:g} h × "
+        f"{md_money(costs.lost_production_per_h)}/h); the same defect caught early costs "
+        f"**{md_money(hy['planned_each'])}**.\n"
+        f"- Detection and false-alarm rates come from the **simulated held-out test fleet**: {N_FAIL} failures "
+        f"({N_FAIL - N_PREDICTABLE} sudden, with no precursor) in {YEARS:.0f} pump-years, scored by models that "
+        "never saw those pumps.\n"
+        "- Scaling is linear: breakdowns and repairs with your failure rate, inspections with pump-years. Spare-pump "
+        "coverage, inventory savings and safety/environmental consequences are not modelled, so the case is "
+        "conservative where a failure would also release product."
+    )
